@@ -1,13 +1,6 @@
 # Integration test of the known-file filter (ADR 0007) against the real CIRCL hashlookup
-# Bloom filter, on a self-hosted runner that keeps the ~1 GB filter cached between runs.
-#
-# Runner: label 'self-hosted' (or set the repository variable ARCHIVERO_RUNNER to another
-# label), with python3 >= 3.9, curl and about 1.5 GB free. The filter lives in
-# ARCHIVERO_CACHE_DIR (repository variable), by default ~/.cache/archivero, and is
-# downloaded again when it is more than 30 days old.
-#
-# The repository is public: jobs never run for pull requests from forks, so outside code
-# never reaches the runner.
+# Bloom filter (~1 GB), on a GitHub-hosted runner. The filter is kept in the Actions cache
+# and downloaded again once a month, so most runs do not fetch it.
 
 name: Known-file sets
 
@@ -25,43 +18,51 @@ permissions:
   contents: read
 
 concurrency:
-  group: known-sets
-  cancel-in-progress: false
+  group: known-sets-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   real-sets:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.ARCHIVERO_RUNNER || 'self-hosted' }}
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Python environment
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q pytest
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: CIRCL hashlookup Bloom filter (cached)
-        env:
-          CACHE_DIR: ${{ vars.ARCHIVERO_CACHE_DIR }}
-        run: |
-          dir="${CACHE_DIR:-$HOME/.cache/archivero}"
-          mkdir -p "$dir"
-          f="$dir/hashlookup-full.bloom"
-          if [ ! -s "$f" ] || [ -n "$(find "$f" -mtime +30)" ]; then
-            curl -fL --retry 3 --retry-delay 30 -o "$f.part" https://cra.circl.lu/hashlookup/hashlookup-full.bloom
-            mv "$f.part" "$f"
-          fi
-          ls -l "$f"
-          echo "ARCHIVERO_BLOOM=$f" >> "$GITHUB_ENV"
+      - run: pip install -q pytest
 
-      - name: Online API too (scheduled and manual runs only)
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: echo "ARCHIVERO_ONLINE=1" >> "$GITHUB_ENV"
+      - name: Cache key (one per month)
+        id: month
+        run: echo "m=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Bloom filter
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/archivero
+          key: hashlookup-bloom-${{ steps.month.outputs.m }}
+          restore-keys: hashlookup-bloom-
+
+      - name: Download the Bloom filter (when this month's is not cached)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cache/archivero
+          curl -fL --retry 3 --retry-delay 30 -o ~/.cache/archivero/hashlookup-full.bloom.part \
+            https://cra.circl.lu/hashlookup/hashlookup-full.bloom
+          mv ~/.cache/archivero/hashlookup-full.bloom.part ~/.cache/archivero/hashlookup-full.bloom
 
       - name: Tests against the real sets
-        run: python -m pytest -q -rs tests/test_known_sets.py
+        run: |
+          ls -l ~/.cache/archivero/hashlookup-full.bloom
+          export ARCHIVERO_BLOOM=~/.cache/archivero/hashlookup-full.bloom
+          # The API only on scheduled and manual runs (it receives CIRCL's own sample hashes).
+          if [ "${{ github.event_name }}" = schedule ] || [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            export ARCHIVERO_ONLINE=1
+          fi
+          python -m pytest -q -rs tests/test_known_sets.py
 
       - name: Full test suite
         run: python -m pytest -q

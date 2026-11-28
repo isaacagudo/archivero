@@ -247,7 +247,8 @@ program folder copied out of its drive, or a loose installer, is recognized too.
 
 The unit tests use small filters built with `BloomFilter.write`. `tests/test_known_sets.py` checks the real CIRCL
 filter (`ARCHIVERO_BLOOM=path`) and API (`ARCHIVERO_ONLINE=1`) and is skipped without them; the *Known-file sets*
-workflow (`.github/workflows/known-sets.yml`) runs it on a self-hosted runner that keeps the filter cached.
+workflow (`.github/workflows/known-sets.yml`) runs it on a GitHub-hosted runner, with the filter in the Actions
+cache (refreshed monthly).
 
 ## Performance
 

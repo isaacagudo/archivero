@@ -3,7 +3,7 @@
 Skipped unless the environment provides them, so the normal suite stays offline:
   ARCHIVERO_BLOOM=/path/to/hashlookup-full.bloom   the CIRCL hashlookup Bloom filter
   ARCHIVERO_ONLINE=1                               also query the CIRCL hashlookup API
-The 'Known-file sets' workflow runs them on a self-hosted runner that keeps the filter cached.
+The 'Known-file sets' workflow runs them on a GitHub-hosted runner, with the filter in the Actions cache.
 """
 
 import hashlib
