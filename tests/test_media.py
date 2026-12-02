@@ -76,9 +76,10 @@ def tree(tmp_path):
     w(r, "Program/skin/icons/app.png", photo(300, 300, (9, 9, 9), fmt="PNG"))  # icon folder
     w(r, "Sample Pictures/Koala.jpg", photo(1024, 768, (120, 120, 0)))      # stock picture
     w(r, "Photos/2019/Koala.jpg", photo(1024, 768, (120, 120, 1), exif=camera_exif()))  # a real koala
-    # A RAW file that Pillow cannot decode, with a JPEG preview inside
+    # A RAW file that Pillow cannot decode, with a full-size JPEG preview inside (large enough to be
+    # decoded at a reduced scale for the thumbnail)
     w(r, "Photos/2019/IMG_0002.CR3", b"\x00\x00\x00\x18ftypcrx " + os.urandom(500) +
-      photo(1200, 800, (50, 50, 50)) + os.urandom(300))
+      photo(3000, 2000, (50, 50, 50)) + os.urandom(300))
     # An archive with a picture found nowhere else and a copy of IMG_0001
     zp = os.path.join(str(r), "Backups", "old.zip")
     os.makedirs(os.path.dirname(zp))
@@ -151,8 +152,21 @@ def test_media_index(tree, tmp_path):
 
     # RAW through its embedded preview
     raw = by_name(con, tree, "Photos/2019/IMG_0002.CR3")
-    assert raw["kind"] == "raw" and raw["status"] == "ok" and (raw["width"], raw["height"]) == (1200, 800)
+    assert raw["kind"] == "raw" and raw["status"] == "ok" and (raw["width"], raw["height"]) == (3000, 2000)
     assert raw["thumb"]
+    with Image.open(os.path.join(db + ".media", *raw["thumb"].split("/"))) as t:
+        assert max(t.size) == 320
+
+    # An index built before the RAW size fix is corrected once, on the next run
+    con.execute("UPDATE media SET width=750, height=500 WHERE hash=?", (raw["hash"],))
+    con.execute("DELETE FROM meta WHERE key='media_raw_rules'")
+    con.commit()
+    build_media_index(con, cfg, archives=True)
+    again = by_name(con, tree, "Photos/2019/IMG_0002.CR3")
+    assert (again["width"], again["height"]) == (3000, 2000)
+    assert by_name(con, tree, "Photos/2019/IMG_0001.jpg")["hash"] == img["hash"]
+    build_media_index(con, cfg, archives=True)  # only once
+    assert len(rows(con)) == len(media)
 
     # Broken file: an error row, so it is not read again
     broken = by_name(con, tree, "Photos/2019/broken.jpg")

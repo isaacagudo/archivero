@@ -24,7 +24,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 from .dates import plausible
-from .db import require_root
+from .db import get_meta, require_root, set_meta
 from .util import Progress, human
 from .zones import Layout, disk_layout
 
@@ -313,9 +313,12 @@ def picture_info(caps, src, kind, ext, cfg):
             meta = exif_meta(prev.getexif())
         rec.update(meta)
         rec["format"] = "RAW (%s)" % ext.upper() if ext else "RAW"
+        w, h = prev.size  # the largest preview's full size, before draft() decodes it reduced
         prev.draft("RGB", (px * 2, px * 2))
         im = _oriented(caps, prev, rec.get("orientation"))
-        rec["width"], rec["height"] = im.size  # the preview's size: the sensor size is not read
+        if rec.get("orientation") in (5, 6, 7, 8):
+            w, h = h, w
+        rec["width"], rec["height"] = w, h
         rec["thumb"], rec["dhash"] = make_thumb(caps, im, px, cfg["media_thumb_quality"])
         rec["status"] = "ok"
         return rec
@@ -739,6 +742,7 @@ def build_media_index(con, cfg, archives=False, long_videos=False, force=False):
     if not run.caps.heif:
         print("Note: pillow-heif is not installed; HEIC/HEIF photos are hashed but not decoded "
               "(pip install \"archivero[heif]\").", file=sys.stderr)
+    redo_raw_sizes(con)
     run.snapshot = _complete_hashes(con, run.caps) if not force else set()
     os.makedirs(run.thumbs, exist_ok=True)
     run.files(long_videos)
@@ -756,6 +760,21 @@ def build_media_index(con, cfg, archives=False, long_videos=False, force=False):
     if run.stats["copies"]:
         print("Identical copies recognized without decoding again: %d." % run.stats["copies"])
     return run.stats
+
+
+RAW_RULES = "2"  # 2: RAW size from the preview before draft() reduced it (1: the reduced size)
+
+
+def redo_raw_sizes(con):
+    """Once: drop the RAW rows indexed with the reduced preview size, so this run indexes them again."""
+    if get_meta(con, "media_raw_rules") == RAW_RULES:
+        return 0
+    n = con.execute("DELETE FROM media WHERE kind = 'raw'").rowcount
+    set_meta(con, "media_raw_rules", RAW_RULES)
+    con.commit()
+    if n:
+        print("Indexing %d RAW files again: their size was the reduced preview's." % n)
+    return n
 
 
 def _complete_hashes(con, caps):
