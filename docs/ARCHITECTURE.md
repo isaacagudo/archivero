@@ -181,8 +181,10 @@ It needs Pillow; ffmpeg and `pillow-heif` are optional.
   copy (file name, `mtime`) stay in `files` and `members`; memento weighs them all.
 - **Thumbnails**: WebP, 320 px on the longest side, orientation applied, stored by hash in
   `<db>.media/ab/cd/<hash>.webp` (relative path in `media.thumb`). JPEGs are decoded at a reduced
-  scale (`draft`). RAW files use their largest embedded JPEG preview; their EXIF is read from the
-  TIFF structure when there is one. HEIC/HEIF needs `pillow-heif`.
+  scale (`draft`). RAW files use their largest embedded JPEG preview, and its full size (before the reduced
+  decoding) is the RAW's width and height, which is the sensor size when the camera embeds a full-size
+  preview; their EXIF is read from the TIFF structure when there is one. Indexes built before this was
+  fixed recorded the reduced size: the next run indexes their RAW files again, once. HEIC/HEIF needs `pillow-heif`.
 - **dHash**: 64-bit difference hash (9×8 greyscale), 16 hex digits, from the oriented image or
   the video frame. Near duplicates are within a few bits of each other.
 - **Long videos** (`video_long`, usually films) are left out unless `--long-videos`.
