@@ -205,8 +205,9 @@ class Source:
         homes = scopes & HOME_SCOPES
         return SCOPES[sorted(homes)[0]]["label"] if homes else "Unknown"
 
-    def profiles(self):
-        return [p.segs[-1] for p in self.places if p.scope in HOME_SCOPES]
+    def profiles(self, root_name=""):
+        """Profile names; a profile found at the scanned root itself is named after the root folder."""
+        return [p.segs[-1] if p.segs else root_name for p in self.places if p.scope in HOME_SCOPES]
 
     def set_version(self, rec):
         """Keep the version file with the highest priority (lowest 'rank')."""

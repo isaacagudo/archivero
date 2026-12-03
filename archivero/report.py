@@ -48,6 +48,11 @@ def known_cell(st):
     return (st[1] or "known") if st[0] == "known" else st[0]
 
 
+def root_name(an):
+    """Name of the scanned folder: names a user profile detected at the root itself."""
+    return os.path.basename(os.path.normpath(an.root))
+
+
 def write_csvs(an, out):
     rows = []
     for p, a in an.agg.items():
@@ -103,8 +108,9 @@ def write_csvs(an, out):
         for src in sorted(an.layout.sources.values(), key=lambda s: s.segs):
             y = src.years()
             ver = src.os_version["name"] if src.os_version else ""
-            w.writerow([an.rel(an.source_name(src)), src.describe(), src.os, ver, "; ".join(src.profiles()), src.files,
-                        src.bytes, "%d-%d" % (y[0], y[1]) if y else "", " | ".join(src.evidence())])
+            w.writerow([an.rel(an.source_name(src)), src.describe(), src.os, ver,
+                        "; ".join(src.profiles(root_name(an))), src.files, src.bytes,
+                        "%d-%d" % (y[0], y[1]) if y else "", " | ".join(src.evidence())])
 
     with open(os.path.join(out, "containers.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -187,7 +193,7 @@ def write_html(an, out, depth):
             ev = "".join("<li>%s</li>" % E(e) for e in src.evidence())
             a("<tr><td>%s</td><td>%s<details><summary class='muted'>evidence</summary><ul>%s</ul></details></td>"
               "<td>%s</td><td class='n'>%d</td><td class='n'>%s</td></tr>" % (
-                  rel(an.source_name(src)) or ".", E(src.describe()), ev, E(", ".join(src.profiles())),
+                  rel(an.source_name(src)) or ".", E(src.describe()), ev, E(", ".join(src.profiles(root_name(an)))),
                   src.files, human(src.bytes)))
         a("</table>")
 
