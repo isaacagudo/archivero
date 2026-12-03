@@ -147,3 +147,24 @@ def test_disk_image_members(an, tree):
     c = an.containers[str(tree / "Images/oldpc.zip")]
     assert "Windows" in c["hint"] and "Toshiba" in c["hint"]
     assert c["zones"]["system"] > 0 and c["personal_missing"]["document"] == 1
+
+
+def test_profile_at_the_scanned_root(tmp_path):
+    """A Linux home scanned as the root itself: the profile takes the root folder's name."""
+    from archivero.report import report
+
+    r = tmp_path / "juan"
+    w(r, ".bashrc", b"export")
+    w(r, ".bash_history", b"ls")
+    w(r, ".config/app/settings.ini", b"s")
+    w(r, "Documentos/tesis.odt", b"T" * 300, 2014)
+    cfg = config.load()
+    con = open_db(str(tmp_path / "inv.db"))
+    scan(con, str(r), cfg)
+    an = Analysis(con, cfg)
+    homes = [s for s in an.layout.sources.values() if s.segs == ()]
+    assert homes and "Linux" in homes[0].describe()
+    out = tmp_path / "report"
+    report(an, str(out))
+    with open(out / "sources.csv", encoding="utf-8") as f:
+        assert "juan" in f.read().splitlines()[1].split(",")
