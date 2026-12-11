@@ -81,8 +81,10 @@ and installers put there. Design in [`OS_LAYOUTS.md`](OS_LAYOUTS.md).
       gzip-compressed (v0.2, ADR 0009)
 - [x] VMDK (sparse, stream-optimized, flat, split, snapshots), VHD/VHDX, QCOW2, VDI, E01 and
       raw images in pieces (`.001`), all read in place (ADR 0009)
-- [ ] APFS, encrypted volumes, DMG/WIM contents, bz2/xz/zstd-compressed images (no seek
-      index today)
+- [x] Time Machine sparse bundles on a NAS (HFS+, hard links counted once) and APFS volumes
+      (current files) (ADR 0009)
+- [ ] Older APFS snapshots (Time Machine on APFS), loose `Backups.backupdb` copies, encrypted
+      volumes, DMG/WIM contents, bz2/xz/zstd-compressed images (no seek index today)
 - [ ] Classify members by content when they are inspected (EXIF dates, video
       duration), not only by name
 - [ ] `archives extract`: extract only selected members, or only what is missing

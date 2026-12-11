@@ -33,7 +33,7 @@
 | 🗜️ **Old software** | Folders of installers, ISOs and `.app` bundles that nobody has touched in years |
 | 🖥️ **Old computers** | Recognizes copied Windows, macOS and Linux drives and profiles, **even partial copies**, keeps personal files apart from system files, and says where they came from: *"Windows XP Service Pack 3, probably a Dell laptop (Latitude D630), personal files from 2006–2008"*. The exact version comes from the drive itself (registry, `SystemVersion.plist`, `os-release`) when it is there |
 | 🔎 **Known software** | Recognizes OS and program files **by content**, even copied out of place, with the public NSRL and CIRCL hashlookup sets, **offline** |
-| 🗃️ **Archives and disk images** | Looks inside zip, tar, 7z, rar, ISO, whole-drive images (even **gzip-compressed** `disk.dd.gz`) and virtual machine disks (VMDK, VHD, QCOW2, VDI), **without extracting them** or needing free space, and tells you whether a backup zip is already extracted somewhere else |
+| 🗃️ **Archives and disk images** | Looks inside zip, tar, 7z, rar, ISO, whole-drive images (even **gzip-compressed** `disk.dd.gz`), virtual machine disks (VMDK, VHD, QCOW2, VDI) and **Time Machine** backups, **without extracting them** or needing free space, and tells you whether a backup zip is already extracted somewhere else |
 | 👯 **Duplicates** | Confirmed by content in two passes, with a sensible rule for which copy to keep |
 | 🧹 **Junk** | `.DS_Store`, `Thumbs.db`, network trash folders, caches and regenerable dependencies |
 
@@ -83,7 +83,7 @@ That confirms or rules out the matches: an archive is only proposed for cleanup 
 | zip, tar, tar.gz/bz2/xz | Python standard library (built in) |
 | a single compressed file: x.gz, x.bz2, x.xz | Python standard library (built in): one member, the file inside |
 | 7z, rar, cab, iso, xar, cpio | [`libarchive-c`](https://pypi.org/project/libarchive-c/) (`pip install ".[archives]"`) or 7-Zip |
-| disk images: raw (dd, img, raw, pieces .001…), gzip-compressed (dd.gz), VMDK, VHD/VHDX, QCOW2, VDI, E01 | [The Sleuth Kit](https://www.sleuthkit.org/) through `pytsk3`, with `indexed_gzip` for .gz and the [libyal](https://github.com/libyal) readers for VMDK, VHD, QCOW2 and E01 (`pip install ".[images]"`): partitions (MBR, GPT) and NTFS, FAT, exFAT, ext, HFS+ |
+| disk images: raw (dd, img, raw, pieces .001…), gzip-compressed (dd.gz), VMDK, VHD/VHDX, QCOW2, VDI, E01, macOS sparse bundles (Time Machine) | [The Sleuth Kit](https://www.sleuthkit.org/) through `pytsk3`, with `indexed_gzip` for .gz and the [libyal](https://github.com/libyal) readers for VMDK, VHD, QCOW2, E01 and APFS (`pip install ".[images]"`): partitions (MBR, GPT) and NTFS, FAT, exFAT, ext, HFS+, APFS |
 | dmg, wim (and the images above when their reader is missing) | [7-Zip](https://www.7-zip.org/) command line (`brew install sevenzip`, `apt install 7zip`): partitions only for disk images |
 
 A **gzip-compressed drive image** has no random access, so the first time it is opened
@@ -91,6 +91,10 @@ archivero decompresses it once, in memory, and keeps a small **seek index** (abo
 GiB of image, in `~/.cache/archivero/gzindex`). From then on any file inside is reached
 directly, and `inspect` reads members in the order they sit on the image. Nothing of the
 image is ever written to disk. Details in [ADR 0009](docs/adr/0009-disk-images-in-place.md).
+
+A **Time Machine** backup on a NAS (`Mac.sparsebundle`) is read the same way. Every backup in
+it links to the unchanged files of the previous one, so archivero lists **each version of each
+file once** and sums up the backups it holds ("12 backups of Mac, 2011-01-01 to 2012-03-04").
 
 ### Photo and video index
 

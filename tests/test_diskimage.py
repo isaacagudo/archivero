@@ -330,3 +330,73 @@ def test_ewf_e01(tmp_path, cfg):
     assert con.execute("SELECT backend, n_members FROM containers").fetchone() == ("tsk+ewf", 4)
     inspect_containers(con, cfg, everything=True)
     assert _members(con, "evidence.E01")[_photo_path("p2-fat16/")] == blake(PHOTO)
+
+
+# ---------------------------------------------------------------- Time Machine and macOS sparse bundles
+
+def time_machine_volume():
+    """Two Time Machine backups on HFS+: an unchanged photo (a file hard link), an unchanged folder
+    (a folder hard link) and a document that changed between them."""
+    from hfsimage import hfsplus
+    first, second = "Backups.backupdb/Mac/2011-01-01-120000/HD/", "Backups.backupdb/Mac/2011-02-01-120000/HD/"
+    return hfsplus(files={first + "Users/ana/notes.txt": b"version 1\n", second + "Users/ana/notes.txt": b"version 2\n"},
+                   linked_files={"photo": PHOTO},
+                   file_links={first + "Users/ana/photo.jpg": "photo", second + "Users/ana/photo.jpg": "photo"},
+                   linked_dirs={"apps": {"Calc.txt": b"calculator" * 50}},
+                   dir_links={first + "Applications": "apps", second + "Applications": "apps"})
+
+
+def test_time_machine_sparsebundle(tmp_path, cfg):
+    pytest.importorskip("pytsk3")
+    from fatimage import sparsebundle
+    r = tmp_path / "nas"
+    bundle = r / "Backups" / "Mac.sparsebundle"
+    sparsebundle(str(bundle), mbr_disk([time_machine_volume()]), band=256 * 1024)
+    con = inventory(tmp_path, r, cfg)
+    # The bands are measured in bulk, not inventoried one by one
+    assert not con.execute("SELECT 1 FROM files WHERE dir LIKE '%sparsebundle%'").fetchone()
+    assert con.execute("SELECT kind FROM detections WHERE path=?", (str(bundle),)).fetchone() == ("sparsebundle",)
+    list_containers(con, cfg)
+    fmt, backend, n, note = con.execute("SELECT format, backend, n_members, note FROM containers").fetchone()
+    assert (fmt, backend) == ("sparsebundle", "tsk+sparsebundle")
+    assert "Time Machine: 2 backups of Mac, 2011-01-01 to 2011-02-01" in note
+    files = _members(con, "Mac.sparsebundle")
+    # Each version of each file once, wherever its hard links are; no private HFS+ folders
+    assert sorted(p.split("/HD/")[1] for p in files) == ["Applications/Calc.txt", "Users/ana/notes.txt",
+                                                        "Users/ana/notes.txt", "Users/ana/photo.jpg"]
+    inspect_containers(con, cfg, everything=True)
+    got = sorted(_members(con, "Mac.sparsebundle").values())
+    assert got == sorted([blake(PHOTO), blake(b"version 1\n"), blake(b"version 2\n"), blake(b"calculator" * 50)])
+    photo = [p for p in files if p.endswith("photo.jpg")][0]
+    assert open_member(str(bundle), "sparsebundle", photo) == PHOTO
+
+
+def test_encrypted_sparsebundle_is_reported(tmp_path, cfg):
+    pytest.importorskip("pytsk3")
+    from fatimage import sparsebundle
+    r = tmp_path / "nas"
+    bundle = r / "Secret.sparsebundle"
+    sparsebundle(str(bundle), mbr_disk([drive_d()]))
+    w(bundle / "token", b"encrcdsa" + b"\0" * 100)
+    con = inventory(tmp_path, r, cfg)
+    list_containers(con, cfg)
+    status, note = con.execute("SELECT status, note FROM containers").fetchone()
+    assert status == "error" and "encrypted" in note
+
+
+def test_apfs_volume(tmp_path, cfg):
+    import shutil
+    import subprocess
+    pytest.importorskip("pytsk3")
+    pytest.importorskip("pyfsapfs")
+    if not shutil.which("mkapfs"):
+        pytest.skip("mkapfs (apfsprogs) is needed to build the test image")
+    r = tmp_path / "nas"
+    img = r / "mac.img"
+    w(img, b"")
+    os.truncate(str(img), 512 * 1024 * 1024)
+    subprocess.run(["mkapfs", str(img)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    con = inventory(tmp_path, r, cfg)
+    list_containers(con, cfg)
+    status, note = con.execute("SELECT status, note FROM containers").fetchone()
+    assert status == "listed" and note.startswith("file systems: apfs")

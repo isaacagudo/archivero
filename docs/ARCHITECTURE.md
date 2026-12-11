@@ -110,7 +110,7 @@ Current detectors:
 | Detector | Recognizes | Mode |
 |---|---|---|
 | `prune` | `node_modules`, `.git`, `__pycache__`, `.venv`, trash folders, system folders | pruned |
-| `software` | `.app`, `.framework`, `.pkg` bundles… | pruned |
+| `software` | `.app`, `.framework`, `.pkg` bundles…; `.sparsebundle` disk images (kind `sparsebundle`, read later as containers) | pruned |
 | `code` | Project roots (`package.json`, `.git`, `pom.xml`, `*.xcodeproj`…) | unit |
 | `mail` | Thunderbird profile (`prefs.js` plus `Mail/`, `ImapMail/`, `abook.*`…), Firefox profile, Apple Mail `.mbox` folders, `.sbd` folders | unit / tag |
 | `music` | Folder with 3 or more tracks that make up at least 60% of its files | tag |
@@ -176,7 +176,8 @@ and disk images.
 - **Sources.** Each image kind becomes the bytes of a disk (`read_at`, `size`), read-only:
   raw files (`dd`, `raw`, `img`, `dsk`); raw images cut in pieces (`x.dd.001`…, only the first
   piece is a container); gzip streams through a seek index (below); VirtualBox VDI through its
-  block map; VMDK (sparse, stream-optimized, flat, split, snapshots through their parent),
+  block map; macOS sparse bundles (Time Machine on a NAS) through `Info.plist` and their band
+  files (the scan measures a `.sparsebundle` folder in bulk, detection `sparsebundle`); VMDK (sparse, stream-optimized, flat, split, snapshots through their parent),
   VHD/VHDX, QCOW2 and EWF `.E01` through the libyal bindings. VMDK extents next to their
   descriptor are not containers. Images that 7-Zip listed before a reader was installed are
   listed again.
@@ -186,7 +187,13 @@ and disk images.
   ext2/3/4, HFS+, ISO 9660, UFS). Members are the allocated files and folders; deleted
   entries, virtual files and NTFS metadata (`$MFT`…) are left out. With more than one file
   system, member paths start with `p<n>-<type>/`. Without pytsk3, or when it cannot read
-  the image, 7-Zip is used as before (it is also the only reader for DMG and WIM).
+  the image, 7-Zip is used as before (it is also the only reader for DMG and WIM). APFS
+  volumes are read with libfsapfs (current files only; encrypted volumes are skipped with a note).
+- **Hard links** count once: a file or folder already listed is not listed again under another
+  path. On a Time Machine HFS+ volume (`Backups.backupdb/<Mac>/<date>/…`, every backup linking to
+  the unchanged files and folders of the previous one) that gives each version of each file
+  once, and the container note sums up the backups. HFS+ private folders (the link targets) and
+  metadata files are left out.
 - **Single compressed files** (`x.gz`, `x.bz2`, `x.xz`) are containers with one member, the
   file inside, from `archive_single_min_mb` (1 MB) up or when the inner name is itself a
   container. If the first 64 KiB of a gzip stream look like a disk (boot sector or MBR

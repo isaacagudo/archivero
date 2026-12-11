@@ -152,3 +152,22 @@ def vdi(disk, block=1024 * 1024):
     struct.pack_into("<QIIII", h, 0x170, len(disk), block, 0, n, len(blocks))
     table = struct.pack("<%dI" % n, *bmap)
     return bytes(h) + table.ljust(off_data - off_blocks, b"\0") + b"".join(blocks)
+
+
+def sparsebundle(path, disk, band=1024 * 1024):
+    """Write `disk` as a macOS sparse bundle folder: Info.plist, token and bands/<hex>; all-zero bands
+    are left out, as macOS does for blocks never written."""
+    import os
+    import plistlib
+    os.makedirs(os.path.join(path, "bands"), exist_ok=True)
+    info = {"CFBundleInfoDictionaryVersion": "6.0", "band-size": band, "bundle-backingstore-version": 1,
+            "diskimage-bundle-type": "com.apple.diskimage.sparsebundle", "size": len(disk)}
+    for name in ("Info.plist", "Info.bckup"):
+        with open(os.path.join(path, name), "wb") as f:
+            plistlib.dump(info, f)
+    open(os.path.join(path, "token"), "wb").close()
+    for i in range(0, len(disk), band):
+        chunk = disk[i:i + band]
+        if chunk.count(0) != len(chunk):
+            with open(os.path.join(path, "bands", "%x" % (i // band)), "wb") as f:
+                f.write(chunk.rstrip(b"\0") if i + band >= len(disk) else chunk)

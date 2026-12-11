@@ -281,7 +281,9 @@ class _Tsk:
     def list(path, kind):
         with diskimage.DiskImage(path, kind, _cfg, _progress) as d:
             members = [Member(inner, size, mtime, None, is_dir) for _, inner, _, size, mtime, is_dir in d.walk()]
-            return members, d.describe()
+            desc = "; ".join([d.describe()] + time_machine_summary(m.inner_path for m in members if m.is_dir)
+                             + d.notes)
+            return members, desc
 
     @staticmethod
     def streams(path, kind, wanted=None):
@@ -300,12 +302,30 @@ class _Tsk:
             return d.read_path(inner.rstrip("/"))
 
 
+TM_SNAPSHOT = re.compile(r"(?:^|/)Backups\.backupdb/([^/]+)/(\d{4}-\d{2}-\d{2}-\d{6})$")
+
+
+def time_machine_summary(dirs):
+    """['Time Machine: 12 backups of Mac, 2011-01-01 to 2012-03-04'] from the folders of an HFS+ backup."""
+    snaps = {}
+    for p in dirs:
+        m = TM_SNAPSHOT.search(p)
+        if m:
+            snaps.setdefault(m.group(1), []).append(m.group(2))
+    out = []
+    for machine, dates in sorted(snaps.items()):
+        dates.sort()
+        out.append("Time Machine: %d backups of %s, %s to %s (each version of a file counted once)" % (
+            len(dates), machine, dates[0][:10], dates[-1][:10]))
+    return out
+
+
 class DiskBackend:
     """Disk images: raw (dd, img, pieces .001…), virtual machine disks (VMDK, VHD/VHDX, QCOW2, VDI) and
     E01, through The Sleuth Kit when installed and able to read them, else 7-Zip (also for DMG and WIM)."""
 
     name = "tsk"
-    formats = {"disk", "image"}
+    formats = {"disk", "image", "sparsebundle"}
 
     def __init__(self):
         self.seven = SevenZipBackend()
@@ -325,6 +345,9 @@ class DiskBackend:
         return k if diskimage.kind_available(k) else None
 
     def _fallback(self, path, err):
+        # 7-Zip cannot read a folder (sparse bundle) nor an encrypted image: say what The Sleuth Kit found.
+        if err is not None and (diskimage.image_kind(path) == "sparsebundle" or "encrypted" in str(err)):
+            raise err
         if not self.seven.available():
             if err is None:
                 k = diskimage.image_kind(path)
@@ -498,11 +521,31 @@ def missing_backend_hint(fmt):
 # Listing and inspection
 # ----------------------------------------------------------------------------------------
 
+def _bundles(con, rows):
+    """macOS sparse bundles (folders): seen as a folder detection, or by their Info.plist when the scan
+    walked into them."""
+    found = {}
+    for path, b, newest in con.execute("SELECT path, bytes, newest FROM detections WHERE kind='sparsebundle'"):
+        found[path] = (b or 0, newest)
+    for path, d, name, size, mtime in rows:
+        if name == "Info.plist" and d.lower().endswith(".sparsebundle") and d not in found:
+            found[d] = (con.execute("SELECT COALESCE(SUM(size), 0) FROM files WHERE dir LIKE ? ESCAPE '\\'",
+                                    (_like_prefix(d) + "%",)).fetchone()[0], mtime)
+    return [(p, s, m) for p, (s, m) in sorted(found.items())]
+
+
+def _like_prefix(d):
+    return d.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _containers(con, paths=None, cfg=None):
     rows = con.execute("SELECT path, dir, name, size, mtime FROM files ORDER BY path").fetchall()
     sel = set(os.path.abspath(p) for p in paths) if paths else None
     min_single = (cfg or DEFAULTS)["archive_single_min_mb"] * 1024 * 1024
     vmdks = {(d, name.lower()) for _, d, name, _, _ in rows if name.lower().endswith((".vmdk", ".000"))}
+    for path, size, mtime in _bundles(con, rows):
+        if sel is None or path in sel:
+            yield path, os.path.basename(path), size, mtime, "sparsebundle"
     for path, d, name, size, mtime in rows:
         fmt = container_format(name)
         if not fmt or (sel is not None and path not in sel):

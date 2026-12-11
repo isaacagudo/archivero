@@ -1,5 +1,6 @@
 """Disk images read in place, never extracted: raw images (dd, img, also cut in pieces .001…),
-gzip-compressed ones (dd.gz), virtual machine disks (VMDK, VHD/VHDX, QCOW2, VDI) and EWF (E01).
+gzip-compressed ones (dd.gz), virtual machine disks (VMDK, VHD/VHDX, QCOW2, VDI), EWF (E01) and
+macOS sparse bundles (Time Machine network backups).
 
 Every kind is a *source* with read_at(offset, n) and a size: raw files directly, VDI and split
 raw images by small readers here, VMDK (sparse, stream-optimized, flat, split, snapshots),
@@ -15,8 +16,12 @@ index lives in a cache folder on the local disk (about 1 MB per GiB of image at 
 left off. Nothing of the image itself is ever written anywhere.
 
 The Sleuth Kit (pytsk3) reads the partition table (MBR, GPT, Apple, BSD) and each file system
-it knows (NTFS, FAT, exFAT, ext2/3/4, HFS+, ISO 9660, UFS). Only allocated files are listed:
-deleted files and file system metadata ($MFT…) are not members.
+it knows (NTFS, FAT, exFAT, ext2/3/4, HFS+, ISO 9660, UFS); APFS volumes are read with
+libfsapfs (their current files; encrypted volumes and snapshots are not read). Only allocated
+files are listed: deleted files and file system metadata ($MFT…) are not members. A file or
+folder reached through several hard links is listed once, so a Time Machine backup on HFS+,
+where every snapshot links to the same unchanged files and folders, counts each version of a
+file once.
 
 Members are read in the order they sit on the image, so hashing a whole image is close to one
 sequential pass even through gzip.
@@ -26,6 +31,7 @@ import bisect
 import hashlib
 import io
 import os
+import plistlib
 import struct
 import time
 from collections import OrderedDict
@@ -250,6 +256,75 @@ class SplitRawImage:
             f.close()
 
 
+class SparseBundleImage:
+    """A macOS sparse bundle (x.sparsebundle/, also Time Machine's network backups): the disk cut in
+    fixed-size band files under bands/, named by their number in hexadecimal. A band that was
+    never written is missing and reads as zeros."""
+
+    def __init__(self, path):
+        info = None
+        for name in ("Info.plist", "Info.bckup"):
+            try:
+                with open(os.path.join(path, name), "rb") as f:
+                    info = plistlib.load(f)
+                break
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                continue
+        if not isinstance(info, dict) or "band-size" not in info or "size" not in info:
+            raise ImageError("not a sparse bundle (no readable Info.plist)")
+        self.dir = os.path.join(path, "bands")
+        self.band, self.size = int(info["band-size"]), int(info["size"])
+        if self.band <= 0:
+            raise ImageError("bad band size in Info.plist")
+        for probe in (os.path.join(path, "token"), os.path.join(self.dir, "0")):
+            try:
+                with open(probe, "rb") as f:
+                    if f.read(8) == b"encrcdsa":
+                        raise ImageError("encrypted sparse bundle: it needs its password, not supported yet")
+            except OSError:
+                pass
+        self._f = OrderedDict()
+
+    def _band(self, i):
+        f = self._f.get(i, False)
+        if f is False:
+            try:
+                f = open(os.path.join(self.dir, "%x" % i), "rb")
+            except FileNotFoundError:
+                f = None
+            self._f[i] = f
+            if len(self._f) > 32:
+                old = self._f.popitem(last=False)[1]
+                if old:
+                    old.close()
+        else:
+            self._f.move_to_end(i)
+        return f
+
+    def read_at(self, off, n):
+        out = []
+        end = min(off + n, self.size)
+        while off < end:
+            i, o = divmod(off, self.band)
+            k = min(end - off, self.band - o)
+            f = self._band(i)
+            b = b""
+            if f is not None:
+                f.seek(o)
+                b = f.read(k)
+            out.append(b.ljust(k, b"\0"))
+            off += k
+        return b"".join(out)
+
+    def save(self):
+        pass
+
+    def close(self):
+        for f in self._f.values():
+            if f:
+                f.close()
+
+
 class VdiImage:
     """VirtualBox VDI (fixed or dynamic): a header, a block map and the allocated blocks."""
 
@@ -361,7 +436,9 @@ KIND_BY_EXT = {".vmdk": "vmdk", ".vhd": "vhd", ".vhdx": "vhd", ".qcow2": "qcow2"
 
 
 def image_kind(path):
-    low = path.lower()
+    low = path.lower().rstrip("/" + os.sep)
+    if low.endswith(".sparsebundle"):
+        return "sparsebundle"
     if low[-4:-3] == "." and low[-3:].isdigit():
         return "split"
     return KIND_BY_EXT.get(os.path.splitext(low)[1], "raw")
@@ -380,6 +457,8 @@ def open_source(path, kind, cfg, progress=None):
         return GzipImage(path, cfg, progress)
     if kind == "split":
         return SplitRawImage(path)
+    if kind == "sparsebundle":
+        return SparseBundleImage(path)
     if kind == "vdi":
         return VdiImage(path)
     if kind in LibyalImage.MODULES:
@@ -445,10 +524,240 @@ def _fs_label(fs):
         return "fs"
 
 
-class Volume:
-    def __init__(self, fs, prefix, label, offset):
-        self.fs, self.prefix, self.label, self.offset = fs, prefix, label, offset
+# HFS+ keeps the targets of hard links in two hidden folders at the root; files and folders are
+# reached through the links (Time Machine relies on them), so the folders themselves are skipped.
+HFS_HIDDEN = {"hfs+ private data", ".hfs+ private directory data", "$extentsfile", "$catalogfile",
+              "$badblockfile", "$allocationfile", "$attributesfile", "$startupfile", ".journal",
+              ".journal_info_block"}
+
+
+def _hidden_name(name):
+    """Root names compared without the NUL and CR characters HFS+ puts in its private folders (The Sleuth
+    Kit shows them as '^')."""
+    return name.lower().strip("\0\r^")
+
+
+class TskVolume:
+    """A file system The Sleuth Kit reads (NTFS, FAT, exFAT, ext, HFS+, ISO 9660, UFS)."""
+
+    def __init__(self, t, fs, offset):
+        self.t, self.fs, self.offset = t, fs, offset
+        self.label = _fs_label(fs)
         self.block_size = fs.info.block_size
+        self.prefix = ""
+
+    def walk(self):
+        """(inner_path, inode, size, mtime, is_dir) of every allocated file and folder. A file or folder
+        reached through several hard links (Time Machine snapshots, NTFS links) is listed once."""
+        t = self.t
+        DIR, REG = t.TSK_FS_META_TYPE_DIR, t.TSK_FS_META_TYPE_REG
+        VIRT = (t.TSK_FS_META_TYPE_VIRT, t.TSK_FS_META_TYPE_VIRT_DIR)
+        NAME_ALLOC, META_ALLOC = int(t.TSK_FS_NAME_FLAG_ALLOC), int(t.TSK_FS_META_FLAG_ALLOC)
+        root = self.fs.open_dir(path="/")
+        stack = [(root, self.prefix)]
+        seen = {root.info.addr}
+        files = set()
+        hidden = NTFS_META if self.label == "ntfs" else HFS_HIDDEN if self.label == "hfs" else ()
+        while stack:
+            d, base = stack.pop()
+            for e in d:
+                name = e.info.name.name
+                if name in (b".", b".."):
+                    continue
+                meta = e.info.meta
+                if meta is None or meta.type in VIRT:
+                    continue
+                if not int(e.info.name.flags) & NAME_ALLOC or not int(meta.flags) & META_ALLOC:
+                    continue
+                name = name.decode("utf-8", "replace")
+                if base == self.prefix and _hidden_name(name) in hidden:
+                    continue
+                inner = base + "/" + name if base else name
+                if meta.type == DIR:
+                    if meta.addr in seen:
+                        continue  # a folder hard link to a folder already listed
+                    seen.add(meta.addr)
+                    yield inner, meta.addr, 0, meta.mtime or None, True
+                    try:
+                        stack.append((e.as_directory(), inner))
+                    except (IOError, RuntimeError):
+                        continue
+                elif meta.type == REG:
+                    if meta.addr in files:
+                        continue  # another hard link to a file already listed
+                    files.add(meta.addr)
+                    yield inner, meta.addr, meta.size or 0, meta.mtime or None, False
+
+    def location(self, inode):
+        """Byte offset in the image of the first data block of a file (to read files in disk order)."""
+        t = self.t
+        try:
+            f = self.fs.open_meta(inode=inode)
+            for a in f:
+                if a.info.type not in (t.TSK_FS_ATTR_TYPE_DEFAULT, t.TSK_FS_ATTR_TYPE_NTFS_DATA,
+                                       t.TSK_FS_ATTR_TYPE_HFS_DATA, t.TSK_FS_ATTR_TYPE_HFS_DEFAULT):
+                    continue
+                if a.info.name and a.info.type == t.TSK_FS_ATTR_TYPE_NTFS_DATA:
+                    continue  # NTFS alternate data stream
+                for r in a:
+                    if r.addr and not int(r.flags) & (int(t.TSK_FS_ATTR_RUN_FLAG_SPARSE) |
+                                                      int(t.TSK_FS_ATTR_RUN_FLAG_FILLER)):
+                        return self.offset + r.addr * self.block_size
+                break
+        except (IOError, RuntimeError):
+            pass
+        return self.offset  # resident or unknown: read it with the file system metadata
+
+    def open_file(self, inode, size):
+        return TskReader(self.fs.open_meta(inode=inode), size)
+
+    def read_path(self, rel):
+        try:
+            f = self.fs.open(path="/" + rel)
+        except (IOError, RuntimeError):
+            return None
+        meta = f.info.meta
+        if meta is None or meta.type != self.t.TSK_FS_META_TYPE_REG:
+            return None
+        return TskReader(f, meta.size or 0).readall()
+
+
+class Region(io.RawIOBase):
+    """A window of a source as a seekable file object (for the libyal readers)."""
+
+    def __init__(self, src, offset, size):
+        self.src, self.offset, self.size, self.pos = src, offset, size, 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def seek(self, off, whence=0):
+        self.pos = off if whence == 0 else self.pos + off if whence == 1 else self.size + off
+        return self.pos
+
+    def tell(self):
+        return self.pos
+
+    def get_size(self):
+        return self.size
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = self.size - self.pos
+        n = max(0, min(n, self.size - self.pos))
+        data = self.src.read_at(self.offset + self.pos, n) if n else b""
+        self.pos += len(data)
+        return data
+
+
+class ApfsVolume:
+    """One volume of an APFS container (libfsapfs), with its current files. Older snapshots (such as
+    Time Machine's on APFS) are not read yet."""
+
+    label = "apfs"
+
+    def __init__(self, vol, offset, name):
+        self.vol, self.offset, self.name = vol, offset, name
+        self.prefix = ""
+
+    def walk(self):
+        stack = [(self.vol.get_root_directory(), self.prefix)]
+        seen, files = set(), set()
+        while stack:
+            d, base = stack.pop()
+            for i in range(d.get_number_of_sub_file_entries()):
+                try:
+                    e = d.get_sub_file_entry(i)
+                except IOError:
+                    continue
+                inner = base + "/" + e.name if base else e.name
+                kind = (e.file_mode or 0) & 0o170000
+                ident = e.identifier
+                mtime = e.get_modification_time_as_integer() / 1e9 if e.modification_time else None
+                if kind == 0o040000:
+                    if ident in seen:
+                        continue
+                    seen.add(ident)
+                    yield inner, ident, 0, mtime, True
+                    stack.append((e, inner))
+                elif kind == 0o100000:
+                    if ident in files:
+                        continue
+                    files.add(ident)
+                    yield inner, ident, e.size or 0, mtime, False
+
+    def location(self, inode):
+        try:
+            e = self.vol.get_file_entry_by_identifier(inode)
+            if e.number_of_extents:
+                return self.offset + e.get_extent(0)[0]
+        except (IOError, TypeError, IndexError):
+            pass
+        return self.offset
+
+    def open_file(self, inode, size):
+        return LibyalReader(self.vol.get_file_entry_by_identifier(inode), size)
+
+    def read_path(self, rel):
+        try:
+            e = self.vol.get_file_entry_by_path("/" + rel)
+        except IOError:
+            return None
+        if e is None or (e.file_mode or 0) & 0o170000 != 0o100000:
+            return None
+        return LibyalReader(e, e.size or 0).readall()
+
+
+class LibyalReader(io.RawIOBase):
+    def __init__(self, e, size):
+        self.e, self.size, self.pos = e, size, 0
+
+    def readable(self):
+        return True
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            return self.readall()
+        n = min(n, self.size - self.pos, 16 * BLOCK)
+        if n <= 0:
+            return b""
+        data = self.e.read_buffer_at_offset(n, self.pos)
+        if not data:
+            raise IOError("short read inside the disk image at %d" % self.pos)
+        self.pos += len(data)
+        return data
+
+    def readall(self):
+        parts = []
+        while True:
+            b = self.read(16 * BLOCK)
+            if not b:
+                return b"".join(parts)
+            parts.append(b)
+
+
+def _apfs_volumes(src, offset, size):
+    mod = _mod("pyfsapfs")
+    if mod is None:
+        return None, "APFS needs libfsapfs-python (pip install \"archivero[images]\")"
+    region = Region(src, offset, size)
+    try:
+        c = mod.container()
+        c.open_file_object(region)
+    except (IOError, OSError):
+        return [], None
+    vols, locked = [], 0
+    for i in range(c.get_number_of_volumes()):
+        v = c.get_volume(i)
+        if v.is_locked():
+            locked += 1
+            continue
+        vols.append(ApfsVolume(v, offset, v.name or "volume %d" % (i + 1)))
+    note = "%d encrypted APFS volume(s) not read (they need their password)" % locked if locked else None
+    return vols, note
 
 
 class DiskImage:
@@ -459,6 +768,7 @@ class DiskImage:
         if pytsk3 is None:
             raise ImageError("reading inside disk images needs pytsk3 (pip install \"archivero[images]\")")
         self.pytsk3 = pytsk3
+        self.notes = []
         self.src = open_source(path, kind, cfg, progress)
         try:
             self.img = _tsk_image_class()(self.src)
@@ -468,7 +778,19 @@ class DiskImage:
             raise
         if not self.volumes:
             self.src.close()
-            raise ImageError("no file system that The Sleuth Kit can read (encrypted, APFS or damaged?)")
+            raise ImageError("; ".join(self.notes) or
+                             "no file system that can be read (encrypted, unknown or damaged?)")
+
+    def _try_fs(self, offset, size):
+        t = self.pytsk3
+        try:
+            return [TskVolume(t, t.FS_Info(self.img, offset=offset), offset)]
+        except IOError:
+            pass
+        vols, note = _apfs_volumes(self.src, offset, size)
+        if note:
+            self.notes.append(note)
+        return vols or []
 
     def _open_volumes(self):
         t = self.pytsk3
@@ -477,87 +799,27 @@ class DiskImage:
             vs = t.Volume_Info(self.img)
             bs = vs.info.block_size
             for p in vs:
-                if not int(p.flags) & int(t.TSK_VS_PART_FLAG_ALLOC):
-                    continue
-                try:
-                    fs = t.FS_Info(self.img, offset=p.start * bs)
-                except IOError:
-                    continue
-                found.append((p.addr, fs, p.start * bs))
+                if int(p.flags) & int(t.TSK_VS_PART_FLAG_ALLOC):
+                    found += self._try_fs(p.start * bs, p.len * bs)
         except IOError:
             pass
         if not found:
-            try:
-                found.append((None, t.FS_Info(self.img, offset=0), 0))
-            except IOError:
-                return []
-        vols = []
-        for n, (addr, fs, off) in enumerate(found, 1):
-            label = _fs_label(fs)
-            prefix = "" if len(found) == 1 else "p%d-%s" % (n, label)
-            vols.append(Volume(fs, prefix, label, off))
-        return vols
+            found = self._try_fs(0, self.src.size)
+        for n, v in enumerate(found, 1):
+            v.prefix = "" if len(found) == 1 else "p%d-%s" % (n, v.label)
+        return found
 
     def describe(self):
         return ", ".join(v.label for v in self.volumes)
 
     def walk(self):
         """(volume, inner_path, inode, size, mtime, is_dir) of every allocated file and folder."""
-        t = self.pytsk3
-        DIR, REG = t.TSK_FS_META_TYPE_DIR, t.TSK_FS_META_TYPE_REG
-        VIRT = (t.TSK_FS_META_TYPE_VIRT, t.TSK_FS_META_TYPE_VIRT_DIR)
-        NAME_ALLOC, META_ALLOC = int(t.TSK_FS_NAME_FLAG_ALLOC), int(t.TSK_FS_META_FLAG_ALLOC)
         for v in self.volumes:
-            root = v.fs.open_dir(path="/")
-            stack = [(root, v.prefix)]
-            seen = {root.info.addr}
-            ntfs = v.label == "ntfs"
-            while stack:
-                d, base = stack.pop()
-                for e in d:
-                    name = e.info.name.name
-                    if name in (b".", b".."):
-                        continue
-                    meta = e.info.meta
-                    if meta is None or meta.type in VIRT:
-                        continue
-                    if not int(e.info.name.flags) & NAME_ALLOC or not int(meta.flags) & META_ALLOC:
-                        continue
-                    name = name.decode("utf-8", "replace")
-                    if ntfs and base == v.prefix and name.lower() in NTFS_META:
-                        continue
-                    inner = base + "/" + name if base else name
-                    if meta.type == DIR:
-                        yield v, inner, meta.addr, 0, meta.mtime or None, True
-                        if meta.addr in seen:
-                            continue
-                        seen.add(meta.addr)
-                        try:
-                            stack.append((e.as_directory(), inner))
-                        except (IOError, RuntimeError):
-                            continue
-                    elif meta.type == REG:
-                        yield v, inner, meta.addr, meta.size or 0, meta.mtime or None, False
+            for item in v.walk():
+                yield (v,) + item
 
     def location(self, v, inode):
-        """Byte offset in the image of the first data block of a file (to read files in disk order)."""
-        t = self.pytsk3
-        try:
-            f = v.fs.open_meta(inode=inode)
-            for a in f:
-                if a.info.type not in (t.TSK_FS_ATTR_TYPE_DEFAULT, t.TSK_FS_ATTR_TYPE_NTFS_DATA,
-                                       t.TSK_FS_ATTR_TYPE_HFS_DATA, t.TSK_FS_ATTR_TYPE_HFS_DEFAULT):
-                    continue
-                if a.info.name:  # NTFS alternate data stream
-                    continue
-                for r in a:
-                    if r.addr and not int(r.flags) & (int(t.TSK_FS_ATTR_RUN_FLAG_SPARSE) |
-                                                      int(t.TSK_FS_ATTR_RUN_FLAG_FILLER)):
-                        return v.offset + r.addr * v.block_size
-                break
-        except (IOError, RuntimeError):
-            pass
-        return v.offset  # resident or unknown: read it with the file system metadata
+        return v.location(inode)
 
     def read_path(self, inner):
         """Content of the file at an inner path (as walk() names it), or None. Only the folders on its
@@ -568,18 +830,11 @@ class DiskImage:
                 if not inner.startswith(v.prefix + "/"):
                     continue
                 rel = inner[len(v.prefix) + 1:]
-            try:
-                f = v.fs.open(path="/" + rel)
-            except (IOError, RuntimeError):
-                return None
-            meta = f.info.meta
-            if meta is None or meta.type != self.pytsk3.TSK_FS_META_TYPE_REG:
-                return None
-            return TskReader(f, meta.size or 0).readall()
+            return v.read_path(rel)
         return None
 
     def open_file(self, v, inode, size):
-        return TskReader(v.fs.open_meta(inode=inode), size)
+        return v.open_file(inode, size)
 
     def close(self):
         self.src.close()

@@ -1,4 +1,4 @@
-# 0009. Disk images, virtual machine disks and single compressed files read in place
+# 0009. Disk images, virtual machine disks, Time Machine and single compressed files read in place
 
 - Status: Accepted
 - Date: 2026-12-11
@@ -7,7 +7,8 @@
 ## Context
 
 Old backups often keep whole drives as raw images (`dd`, `img`), usually gzip-compressed (`disk.dd.gz`), and
-virtual machines as VMDK, VHD/VHDX, QCOW2 or VDI disks; they can make up a large share of a collection. ADR 0003
+virtual machines as VMDK, VHD/VHDX, QCOW2 or VDI disks, and Macs back up to a NAS as Time Machine sparse
+bundles; they can make up a large share of a collection. ADR 0003
 left them out: 7-Zip only sees the partitions of a disk image, not the files inside them, and a gzip stream has
 no random access, while a file system can only be read by seeking. Extracting the image first would need as much free disk space as the drive it came from, which is
 exactly what the tool must not require.
@@ -23,13 +24,24 @@ Single compressed files (`dump.sql.gz`, `notes.txt.xz`) were not containers at a
   - raw images (`dd`, `raw`, `img`, `dsk`) directly, and raw images cut in pieces (`disk.dd.001`, `.002`…, or from
     `.000`) as one; only the first piece is a container;
   - VirtualBox VDI (fixed and dynamic) by a small reader of its block map;
+  - macOS sparse bundles (`x.sparsebundle/`, what Time Machine writes to a network disk) by a small reader of
+    `Info.plist` and the `bands/` files (missing bands read as zeros). The scan measures the bundle in bulk
+    instead of inventorying its bands, and `archives list` takes it as a container. Encrypted bundles are
+    reported, not read;
   - VMDK (monolithic sparse, stream-optimized, flat, split in 2 GB extents, and snapshots read through their
     parent disk), VHD and VHDX, QCOW2, and EWF (`.E01`, with its segments) through the libyal bindings (`pyvmdk`,
     `pyvhdi`, `pyqcow`, `pyewf`). VMDK extents (`-flat.vmdk`, `-s001.vmdk`) whose descriptor sits in the same
     folder are read through it and are not containers of their own.
 
   7-Zip remains the fallback when a reader is missing or cannot read the image, and for DMG and WIM. Images that
-  7-Zip listed before a reader was installed are listed again automatically. Only allocated files
+  7-Zip listed before a reader was installed are listed again automatically.
+- **APFS** volumes, which The Sleuth Kit cannot reach through pytsk3, are read with libfsapfs (`pyfsapfs`): their
+  current files. Encrypted volumes are reported and skipped.
+- **Hard links count once.** A file or folder reached through several hard links is one member, at the first
+  path where it is found. A Time Machine backup on HFS+ links every snapshot to the unchanged files and folders
+  of the previous one, so each version of a file is one member, and the container's note summarizes the backups
+  ("Time Machine: 12 backups of Mac, 2011-01-01 to 2012-03-04"). HFS+ private folders and metadata files are not
+  members. Only allocated files
   are members: deleted files and file system metadata (`$MFT`…) are not. With more than one file system, member
   paths start with `p<n>-<type>/` (`p2-ntfs/Users/…`).
 - **gzip-compressed disk images** are recognized by their first decompressed bytes (partition table, boot sector,
@@ -54,7 +66,7 @@ Single compressed files (`dump.sql.gz`, `notes.txt.xz`) were not containers at a
   `member_versions` table, so the description of a zipped or imaged drive gains its exact version. The online API
   still only ever sees executables.
 - pytsk3 (Apache 2.0, bundling The Sleuth Kit), indexed_gzip (zlib licence) and the libyal bindings (LGPL 3.0 or
-  later: libvmdk, libvhdi, libqcow, libewf) are optional: `pip install "archivero[images]"`. Without them, images
+  later: libvmdk, libvhdi, libqcow, libewf, libfsapfs) are optional: `pip install "archivero[images]"`. Without them, images
   fall back to 7-Zip and a compressed image is listed as one member with a note.
 
 ## Consequences
@@ -64,4 +76,7 @@ Single compressed files (`dump.sql.gz`, `notes.txt.xz`) were not containers at a
   allow); `inspect` and `media --archives` then read only what they need, in disk order.
 - The schema keeps version 2: `member_versions` is a new table, and existing tables are unchanged.
 - Not covered yet: bz2/xz/zstd-compressed images (no seek index), DMG and WIM contents (7-Zip only lists them),
-  APFS, BitLocker/FileVault/LUKS-encrypted volumes, and archives nested inside archives or images.
+  older APFS snapshots (Time Machine on APFS, macOS 11 and later, keeps each backup as one; only the current
+  files are read), encrypted bundles and volumes (BitLocker, FileVault, LUKS), loose `Backups.backupdb` folders
+  copied outside a bundle (hard links are not followed on disk yet), and archives nested inside archives or
+  images.
