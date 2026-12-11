@@ -1,4 +1,9 @@
-"""Disk images read in place: raw images (dd, img) and gzip-compressed ones (dd.gz), never extracted.
+"""Disk images read in place, never extracted: raw images (dd, img, also cut in pieces .001…),
+gzip-compressed ones (dd.gz), virtual machine disks (VMDK, VHD/VHDX, QCOW2, VDI) and EWF (E01).
+
+Every kind is a *source* with read_at(offset, n) and a size: raw files directly, VDI and split
+raw images by small readers here, VMDK (sparse, stream-optimized, flat, split, snapshots),
+VHD/VHDX, QCOW2 and E01 through the libyal bindings (pyvmdk, pyvhdi, pyqcow, pyewf).
 
 A disk image holds a partition table and file systems, which can only be read with random
 access. Raw images are files on disk, so they are opened directly. A gzip stream has no
@@ -17,9 +22,11 @@ Members are read in the order they sit on the image, so hashing a whole image is
 sequential pass even through gzip.
 """
 
+import bisect
 import hashlib
 import io
 import os
+import struct
 import time
 from collections import OrderedDict
 
@@ -194,8 +201,190 @@ class RawImage:
         self.f.close()
 
 
-def open_source(path, compressed, cfg, progress=None):
-    return GzipImage(path, cfg, progress) if compressed else RawImage(path)
+class SplitRawImage:
+    """A raw image cut in numbered pieces (disk.dd.001, .002…), read as one."""
+
+    def __init__(self, path):
+        base, num = path[:-3], path[-3:]
+        if not num.isdigit():
+            raise ImageError("not a numbered piece: %s" % path)
+        self.parts = []
+        i, width = int(num), len(num)
+        while os.path.isfile(base + str(i).zfill(width)):
+            p = base + str(i).zfill(width)
+            self.parts.append((p, os.path.getsize(p)))
+            i += 1
+        self.starts, pos = [], 0
+        for _, size in self.parts:
+            self.starts.append(pos)
+            pos += size
+        self.size = pos
+        self._open = {}
+
+    def _f(self, i):
+        f = self._open.get(i)
+        if f is None:
+            f = self._open[i] = open(self.parts[i][0], "rb")
+        return f
+
+    def read_at(self, off, n):
+        out = []
+        i = max(0, bisect.bisect_right(self.starts, off) - 1)
+        while n > 0 and i < len(self.parts):
+            f = self._f(i)
+            f.seek(off - self.starts[i])
+            b = f.read(min(n, self.parts[i][1] - (off - self.starts[i])))
+            if not b:
+                break
+            out.append(b)
+            off += len(b)
+            n -= len(b)
+            i += 1
+        return b"".join(out)
+
+    def save(self):
+        pass
+
+    def close(self):
+        for f in self._open.values():
+            f.close()
+
+
+class VdiImage:
+    """VirtualBox VDI (fixed or dynamic): a header, a block map and the allocated blocks."""
+
+    SIGNATURE = 0xBEDA107F
+
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        try:
+            h = self.f.read(0x200)
+            if len(h) < 0x188 or struct.unpack_from("<I", h, 0x40)[0] != self.SIGNATURE:
+                raise ImageError("not a VirtualBox VDI image")
+            if struct.unpack_from("<I", h, 0x44)[0] >> 16 != 1:
+                raise ImageError("unsupported VDI version")
+            off_blocks, self.off_data = struct.unpack_from("<II", h, 0x154)
+            self.size, self.block, self.extra, n = struct.unpack_from("<QIII", h, 0x170)
+            if not self.block or self.block & (self.block - 1):
+                raise ImageError("bad VDI block size")
+            self.f.seek(off_blocks)
+            self.map = struct.unpack("<%dI" % n, self.f.read(4 * n))
+        except (struct.error, ImageError):
+            self.f.close()
+            raise
+
+    def read_at(self, off, n):
+        out = []
+        end = min(off + n, self.size)
+        while off < end:
+            i, o = divmod(off, self.block)
+            k = min(end - off, self.block - o)
+            entry = self.map[i] if i < len(self.map) else 0xFFFFFFFF
+            if entry >= 0xFFFFFFFE:  # not allocated or zeroed
+                out.append(bytes(k))
+            else:
+                self.f.seek(self.off_data + entry * (self.block + self.extra) + self.extra + o)
+                b = self.f.read(k)
+                out.append(b.ljust(k, b"\0"))
+            off += k
+        return b"".join(out)
+
+    def save(self):
+        pass
+
+    def close(self):
+        self.f.close()
+
+
+class LibyalImage:
+    """VMDK, VHD/VHDX, QCOW2 and EWF (E01) through the libyal Python bindings (read-only)."""
+
+    MODULES = {"vmdk": "pyvmdk", "vhd": "pyvhdi", "qcow2": "pyqcow", "ewf": "pyewf"}
+
+    def __init__(self, path, kind):
+        mod = _mod(self.MODULES[kind])
+        if mod is None:
+            raise ImageError("reading inside %s images needs %s (pip install \"archivero[images]\")" % (
+                kind.upper(), self.MODULES[kind].replace("py", "lib", 1) + "-python"))
+        self.kind, self.mod = kind, mod
+        self.chain = []  # VMDK snapshots: the parent disks they read through
+        try:
+            self.h = self._open(path)
+            self.size = self.h.get_media_size()
+        except (IOError, OSError, ValueError) as err:
+            self.close()
+            raise ImageError("%s: %s" % (kind.upper(), err))
+
+    def _open(self, path, depth=0):
+        m = self.mod
+        if self.kind == "vmdk":
+            h = m.handle()
+            h.open(path)
+            h.open_extent_data_files()
+            parent = h.get_parent_filename() if h.get_parent_content_identifier() not in (None, 0xFFFFFFFF) else None
+            if parent and depth < 32:
+                ppath = os.path.join(os.path.dirname(path), parent)
+                if not os.path.isfile(ppath):
+                    raise ImageError("snapshot of %s, which is not next to it" % parent)
+                ph = self._open(ppath, depth + 1)
+                self.chain.append(ph)
+                h.set_parent(ph)
+            return h
+        if self.kind == "ewf":
+            h = m.handle()
+            h.open(m.glob(path))
+            return h
+        h = m.file()
+        h.open(path)
+        return h
+
+    def read_at(self, off, n):
+        if off >= self.size:
+            return b""
+        return self.h.read_buffer_at_offset(min(n, self.size - off), off)
+
+    def save(self):
+        pass
+
+    def close(self):
+        for h in [getattr(self, "h", None)] + self.chain[::-1]:
+            if h is not None:
+                try:
+                    h.close()
+                except Exception:
+                    pass
+
+
+# Kind of image by file name; the kind decides how the bytes of the disk are reached.
+KIND_BY_EXT = {".vmdk": "vmdk", ".vhd": "vhd", ".vhdx": "vhd", ".qcow2": "qcow2", ".qcow": "qcow2",
+               ".e01": "ewf", ".ex01": "ewf", ".vdi": "vdi", ".gz": "gzip"}
+
+
+def image_kind(path):
+    low = path.lower()
+    if low[-4:-3] == "." and low[-3:].isdigit():
+        return "split"
+    return KIND_BY_EXT.get(os.path.splitext(low)[1], "raw")
+
+
+def kind_available(kind):
+    if kind == "gzip":
+        return have_indexed_gzip()
+    if kind in LibyalImage.MODULES:
+        return _mod(LibyalImage.MODULES[kind]) is not None
+    return True
+
+
+def open_source(path, kind, cfg, progress=None):
+    if kind is True or kind == "gzip":
+        return GzipImage(path, cfg, progress)
+    if kind == "split":
+        return SplitRawImage(path)
+    if kind == "vdi":
+        return VdiImage(path)
+    if kind in LibyalImage.MODULES:
+        return LibyalImage(path, kind)
+    return RawImage(path)
 
 
 def _tsk_image_class():
@@ -265,12 +454,12 @@ class Volume:
 class DiskImage:
     """Open file systems of a disk image. Use as a context manager."""
 
-    def __init__(self, path, compressed, cfg, progress=None):
+    def __init__(self, path, kind, cfg, progress=None):
         pytsk3 = _mod("pytsk3")
         if pytsk3 is None:
             raise ImageError("reading inside disk images needs pytsk3 (pip install \"archivero[images]\")")
         self.pytsk3 = pytsk3
-        self.src = open_source(path, compressed, cfg, progress)
+        self.src = open_source(path, kind, cfg, progress)
         try:
             self.img = _tsk_image_class()(self.src)
             self.volumes = self._open_volumes()

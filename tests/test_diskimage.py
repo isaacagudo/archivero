@@ -223,3 +223,110 @@ def test_media_inside_disk_image(tmp_path, cfg):
 def _mk(path):
     os.makedirs(os.path.dirname(str(path)), exist_ok=True)
     return str(path)
+
+
+# ---------------------------------------------------------------- virtual machine disks and pieces
+
+def _members(con, name):
+    return dict(con.execute("SELECT inner_path, full_hash FROM members WHERE is_dir=0 AND container LIKE ?",
+                            ("%/" + name,)))
+
+
+def _photo_path(prefix=""):
+    return prefix + "DCIM/100CANON/IMG_0001.JPG"
+
+
+def test_split_raw_and_vdi(tmp_path, cfg):
+    pytest.importorskip("pytsk3")
+    from fatimage import vdi
+    r = tmp_path / "nas"
+    disk = mbr_disk([drive_c(), drive_d()])
+    piece = 3 * 1024 * 1024
+    for i in range(0, len(disk), piece):
+        w(r / "split" / ("pc.dd.%03d" % (i // piece + 1)), disk[i:i + piece])
+    w(r / "vm" / "xp.vdi", vdi(disk))
+    con = inventory(tmp_path, r, cfg)
+    list_containers(con, cfg)
+    rows = {os.path.basename(p): (b, n) for p, b, n in con.execute(
+        "SELECT path, backend, n_members FROM containers")}
+    assert rows == {"pc.dd.001": ("tsk+split", 4), "xp.vdi": ("tsk+vdi", 4)}   # .002… are not containers
+    inspect_containers(con, cfg, everything=True)
+    for name in ("pc.dd.001", "xp.vdi"):
+        assert _members(con, name)[_photo_path("p2-fat16/")] == blake(PHOTO)
+        assert _members(con, name)["p1-fat16/DOCUME~1/ANA/MYDOCU~1/NOTES.TXT"] == blake(NOTES)
+
+
+def _run(*cmd):
+    import subprocess
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def test_vmdk_vhd_qcow2_through_libyal(tmp_path, cfg):
+    """VMDK (sparse, stream-optimized, flat, split, snapshot), VHD, VHDX and QCOW2, made with qemu-img."""
+    import shutil
+    pytest.importorskip("pytsk3")
+    for mod in ("pyvmdk", "pyvhdi", "pyqcow"):
+        pytest.importorskip(mod)
+    if not shutil.which("qemu-img"):
+        pytest.skip("qemu-img is needed to build the test images")
+    r = tmp_path / "nas"
+    os.makedirs(str(r / "vms"))
+    raw = tmp_path / "disk.raw"
+    w(raw, mbr_disk([drive_c(), drive_d()]))
+    out = str(r / "vms")
+    for sub in ("monolithicSparse", "streamOptimized", "monolithicFlat", "twoGbMaxExtentSparse"):
+        _run("qemu-img", "convert", "-f", "raw", "-O", "vmdk", "-o", "subformat=" + sub, str(raw),
+             os.path.join(out, sub + ".vmdk"))
+    _run("qemu-img", "create", "-q", "-f", "vmdk", "-b", "monolithicSparse.vmdk", "-F", "vmdk",
+         os.path.join(out, "monolithicSparse-000001.vmdk"))
+    _run("qemu-img", "convert", "-f", "raw", "-O", "vpc", str(raw), os.path.join(out, "dynamic.vhd"))
+    _run("qemu-img", "convert", "-f", "raw", "-O", "vhdx", str(raw), os.path.join(out, "disk.vhdx"))
+    _run("qemu-img", "convert", "-f", "raw", "-O", "qcow2", str(raw), os.path.join(out, "disk.qcow2"))
+    con = inventory(tmp_path, r, cfg)
+    list_containers(con, cfg)
+    rows = {os.path.basename(p): (b, n) for p, b, n in con.execute(
+        "SELECT path, backend, n_members FROM containers")}
+    # Extents (-flat.vmdk, -s001.vmdk) are read through their descriptor, never on their own
+    assert rows == {"monolithicSparse.vmdk": ("tsk+vmdk", 4), "streamOptimized.vmdk": ("tsk+vmdk", 4),
+                    "monolithicFlat.vmdk": ("tsk+vmdk", 4), "twoGbMaxExtentSparse.vmdk": ("tsk+vmdk", 4),
+                    "monolithicSparse-000001.vmdk": ("tsk+vmdk", 4), "dynamic.vhd": ("tsk+vhd", 4),
+                    "disk.vhdx": ("tsk+vhd", 4), "disk.qcow2": ("tsk+qcow2", 4)}
+    inspect_containers(con, cfg, everything=True)
+    for name in rows:
+        assert _members(con, name)[_photo_path("p2-fat16/")] == blake(PHOTO), name
+    vm = os.path.join(out, "streamOptimized.vmdk")
+    assert open_member(vm, "image", "p1-fat16/DOCUME~1/ANA/MYDOCU~1/NOTES.TXT") == NOTES
+
+
+def test_images_listed_by_7zip_before_are_listed_again(tmp_path, cfg):
+    pytest.importorskip("pytsk3")
+    from fatimage import vdi
+    r = tmp_path / "nas"
+    w(r / "xp.vdi", vdi(mbr_disk([drive_d()])))
+    con = inventory(tmp_path, r, cfg)
+    path = str(r / "xp.vdi")
+    con.execute("INSERT INTO containers(path, format, backend, status, n_members) VALUES(?, 'image', '7zip', "
+                "'listed', 1)", (path,))
+    con.execute("INSERT INTO members(container, inner_path, size) VALUES(?, '0.fat', 1)", (path,))
+    list_containers(con, cfg)
+    assert con.execute("SELECT backend FROM containers").fetchone()[0] == "tsk+vdi"
+    assert _photo_path() in _members(con, "xp.vdi")
+
+
+def test_ewf_e01(tmp_path, cfg):
+    import shutil
+    import subprocess
+    pytest.importorskip("pytsk3")
+    pytest.importorskip("pyewf")
+    if not shutil.which("ewfacquirestream"):
+        pytest.skip("ewfacquirestream (ewf-tools) is needed to build the test image")
+    r = tmp_path / "nas"
+    os.makedirs(str(r))
+    subprocess.run(["ewfacquirestream", "-q", "-t", str(r / "evidence"), "-c", "none", "-C", "x", "-D", "x",
+                    "-E", "x", "-e", "x", "-N", "x"], input=mbr_disk([drive_c(), drive_d()]), check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    con = inventory(tmp_path, r, cfg)
+    list_containers(con, cfg)
+    assert con.execute("SELECT backend, n_members FROM containers").fetchone() == ("tsk+ewf", 4)
+    inspect_containers(con, cfg, everything=True)
+    assert _members(con, "evidence.E01")[_photo_path("p2-fat16/")] == blake(PHOTO)

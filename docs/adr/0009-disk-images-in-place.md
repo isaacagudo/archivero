@@ -1,4 +1,4 @@
-# 0009. Disk images and single compressed files read in place
+# 0009. Disk images, virtual machine disks and single compressed files read in place
 
 - Status: Accepted
 - Date: 2026-12-11
@@ -6,10 +6,10 @@
 
 ## Context
 
-Old backups often keep whole drives as raw images (`dd`, `img`), usually gzip-compressed (`disk.dd.gz`), and they
-can make up a large share of a collection. ADR 0003 left them out: 7-Zip only sees the partitions of a raw
-image, not the files inside them, and a gzip stream has no random access, while a file system can only be read by
-seeking. Extracting the image first would need as much free disk space as the drive it came from, which is
+Old backups often keep whole drives as raw images (`dd`, `img`), usually gzip-compressed (`disk.dd.gz`), and
+virtual machines as VMDK, VHD/VHDX, QCOW2 or VDI disks; they can make up a large share of a collection. ADR 0003
+left them out: 7-Zip only sees the partitions of a disk image, not the files inside them, and a gzip stream has
+no random access, while a file system can only be read by seeking. Extracting the image first would need as much free disk space as the drive it came from, which is
 exactly what the tool must not require.
 
 Single compressed files (`dump.sql.gz`, `notes.txt.xz`) were not containers at all, and the known-file filter
@@ -17,9 +17,19 @@ Single compressed files (`dump.sql.gz`, `notes.txt.xz`) were not containers at a
 
 ## Decision
 
-- **Raw disk images** (`dd`, `raw`, `img`, `dsk`) are read with The Sleuth Kit (`pytsk3`): partition tables (MBR,
-  GPT, Apple, BSD) and the file systems it knows (NTFS, FAT, exFAT, ext2/3/4, HFS+, ISO 9660, UFS). The image file
-  is opened read-only; 7-Zip remains the fallback when pytsk3 is missing or cannot read it. Only allocated files
+- **Disk images** are read with The Sleuth Kit (`pytsk3`): partition tables (MBR, GPT, Apple, BSD) and the file
+  systems it knows (NTFS, FAT, exFAT, ext2/3/4, HFS+, ISO 9660, UFS). It reads the disk through a *source* that
+  turns each container into the bytes of the disk, all read-only:
+  - raw images (`dd`, `raw`, `img`, `dsk`) directly, and raw images cut in pieces (`disk.dd.001`, `.002`…, or from
+    `.000`) as one; only the first piece is a container;
+  - VirtualBox VDI (fixed and dynamic) by a small reader of its block map;
+  - VMDK (monolithic sparse, stream-optimized, flat, split in 2 GB extents, and snapshots read through their
+    parent disk), VHD and VHDX, QCOW2, and EWF (`.E01`, with its segments) through the libyal bindings (`pyvmdk`,
+    `pyvhdi`, `pyqcow`, `pyewf`). VMDK extents (`-flat.vmdk`, `-s001.vmdk`) whose descriptor sits in the same
+    folder are read through it and are not containers of their own.
+
+  7-Zip remains the fallback when a reader is missing or cannot read the image, and for DMG and WIM. Images that
+  7-Zip listed before a reader was installed are listed again automatically. Only allocated files
   are members: deleted files and file system metadata (`$MFT`…) are not. With more than one file system, member
   paths start with `p<n>-<type>/` (`p2-ntfs/Users/…`).
 - **gzip-compressed disk images** are recognized by their first decompressed bytes (partition table, boot sector,
@@ -43,9 +53,9 @@ Single compressed files (`dump.sql.gz`, `notes.txt.xz`) were not containers at a
   computing BLAKE2b and SHA-1 in one read. Results go to the same `known` table; OS versions to a new
   `member_versions` table, so the description of a zipped or imaged drive gains its exact version. The online API
   still only ever sees executables.
-- pytsk3 (Apache 2.0, bundling The Sleuth Kit) and indexed_gzip (zlib licence) are optional: `pip install
-  "archivero[images]"`. Without them, raw images fall back to 7-Zip and a compressed image is listed as one member
-  with a note.
+- pytsk3 (Apache 2.0, bundling The Sleuth Kit), indexed_gzip (zlib licence) and the libyal bindings (LGPL 3.0 or
+  later: libvmdk, libvhdi, libqcow, libewf) are optional: `pip install "archivero[images]"`. Without them, images
+  fall back to 7-Zip and a compressed image is listed as one member with a note.
 
 ## Consequences
 
@@ -53,5 +63,5 @@ Single compressed files (`dump.sql.gz`, `notes.txt.xz`) were not containers at a
 - Listing a compressed image the first time reads all of it once (as fast as the network and one gzip core
   allow); `inspect` and `media --archives` then read only what they need, in disk order.
 - The schema keeps version 2: `member_versions` is a new table, and existing tables are unchanged.
-- Not covered yet: bz2/xz/zstd-compressed images (no seek index), split images (`.001`), forensic formats (E01),
-  APFS and encrypted volumes, and archives nested inside archives or images.
+- Not covered yet: bz2/xz/zstd-compressed images (no seek index), DMG and WIM contents (7-Zip only lists them),
+  APFS, BitLocker/FileVault/LUKS-encrypted volumes, and archives nested inside archives or images.

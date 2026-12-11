@@ -15,13 +15,14 @@ Backends, tried in order for each format:
   zip, tar            -> Python standard library (always available)
   7z, rar, cab, iso,
   xar, cpio           -> libarchive-c (pip install libarchive-c), then 7-Zip CLI
-  dd, raw, img, dsk,
-  and gzip-compressed
-  disk images (dd.gz)  -> The Sleuth Kit (pip install pytsk3; indexed_gzip for .gz), then 7-Zip
+  disk images: dd, raw,
+  img, pieces .001…,
+  dd.gz, vmdk, vhd(x),
+  qcow2, vdi, E01      -> The Sleuth Kit (pytsk3; indexed_gzip for .gz; libyal readers for
+                          vmdk, vhd, qcow2, E01; see diskimage.py), then 7-Zip
   gz, bz2, xz (one
   compressed file)     -> Python standard library: one member, the file inside
-  dmg, vmdk, vhd(x),
-  vdi, qcow2, wim      -> 7-Zip CLI (7zz / 7z / 7za)
+  dmg, wim             -> 7-Zip CLI (7zz / 7z / 7za)
 
 Every backend's streams(path, wanted=None) yields (Member, file object) for the members, or
 only for the inner paths in `wanted`; open_member() reads one member, with random access
@@ -33,6 +34,7 @@ import gzip
 import hashlib
 import lzma
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,10 +58,15 @@ TAR_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2", ".tar.xz
 FORMAT_BY_EXT = {
     "zip": "zip", "7z": "7z", "rar": "rar", "cab": "cab", "iso": "iso", "xar": "xar",
     "cpio": "cpio", "dmg": "image", "vmdk": "image", "vhd": "image", "vhdx": "image",
-    "vdi": "image", "qcow2": "image", "wim": "image", "toast": "iso",
-    "dd": "disk", "raw": "disk", "img": "disk", "dsk": "disk",
+    "vdi": "image", "qcow2": "image", "wim": "image", "toast": "iso", "vhdx": "image", "qcow": "image",
+    "dd": "disk", "raw": "disk", "img": "disk", "dsk": "disk", "e01": "disk", "ex01": "disk",
     "gz": "gz", "bz2": "bz2", "xz": "xz",
 }
+SPLIT_FIRST = (".dd.001", ".img.001", ".raw.001", ".dsk.001", ".dd.000", ".img.000", ".raw.000")
+VMDK_EXTENT = re.compile(r"(?i)^(.*)-(flat|s\d{3}|f\d{3}|delta|sesparse|ctk)\.vmdk$")
+# Image formats 7-Zip reads but The Sleuth Kit cannot get to (no reader for their container).
+SEVEN_ONLY = (".dmg", ".wim", ".toast")
+
 # One compressed file (not a tarball): a container with a single member, or a compressed disk image.
 SINGLE = {"gz": (".gz", gzip.open), "bz2": (".bz2", bz2.open), "xz": (".xz", lzma.open)}
 
@@ -81,8 +88,11 @@ def container_format(name):
     low = name.lower()
     if low.endswith(TAR_SUFFIXES):
         return "tar"
+    if low.endswith(SPLIT_FIRST):
+        return "disk"  # first piece of a raw image cut in pieces (disk.dd.001)
     ext = os.path.splitext(low)[1].lstrip(".")
     return FORMAT_BY_EXT.get(ext)
+
 
 
 def _wants(wanted, inner):
@@ -268,14 +278,14 @@ class _Tsk:
     """Files inside a disk image through The Sleuth Kit (diskimage.py), read in disk order."""
 
     @staticmethod
-    def list(path, compressed):
-        with diskimage.DiskImage(path, compressed, _cfg, _progress) as d:
+    def list(path, kind):
+        with diskimage.DiskImage(path, kind, _cfg, _progress) as d:
             members = [Member(inner, size, mtime, None, is_dir) for _, inner, _, size, mtime, is_dir in d.walk()]
             return members, d.describe()
 
     @staticmethod
-    def streams(path, compressed, wanted=None):
-        with diskimage.DiskImage(path, compressed, _cfg, _progress) as d:
+    def streams(path, kind, wanted=None):
+        with diskimage.DiskImage(path, kind, _cfg, _progress) as d:
             todo = []
             for v, inner, inode, size, mtime, is_dir in d.walk():
                 if not is_dir and _wants(wanted, inner):
@@ -285,16 +295,17 @@ class _Tsk:
                 yield Member(inner, size, mtime), d.open_file(v, inode, size)
 
     @staticmethod
-    def open_member(path, compressed, inner):
-        with diskimage.DiskImage(path, compressed, _cfg, _progress) as d:
+    def open_member(path, kind, inner):
+        with diskimage.DiskImage(path, kind, _cfg, _progress) as d:
             return d.read_path(inner.rstrip("/"))
 
 
 class DiskBackend:
-    """Raw disk images (dd, img…): The Sleuth Kit when installed and it reads the image, else 7-Zip."""
+    """Disk images: raw (dd, img, pieces .001…), virtual machine disks (VMDK, VHD/VHDX, QCOW2, VDI) and
+    E01, through The Sleuth Kit when installed and able to read them, else 7-Zip (also for DMG and WIM)."""
 
     name = "tsk"
-    formats = {"disk"}
+    formats = {"disk", "image"}
 
     def __init__(self):
         self.seven = SevenZipBackend()
@@ -305,26 +316,45 @@ class DiskBackend:
     def indexed(self, fmt, path):
         return True
 
+    @staticmethod
+    def kind(path):
+        """How The Sleuth Kit reaches this image's bytes, or None if it cannot."""
+        if not diskimage.have_tsk() or path.lower().endswith(SEVEN_ONLY):
+            return None
+        k = diskimage.image_kind(path)
+        return k if diskimage.kind_available(k) else None
+
+    def _fallback(self, path, err):
+        if not self.seven.available():
+            if err is None:
+                k = diskimage.image_kind(path)
+                raise diskimage.ImageError("needs 7-Zip, or pytsk3 and the reader for %s images "
+                                           "(pip install \"archivero[images]\")" % k.upper())
+            raise err
+
     def list(self, path):
-        if diskimage.have_tsk():
+        kind, err = self.kind(path), None
+        if kind:
             try:
-                members, desc = _Tsk.list(path, False)
-                self.last = ("tsk", "file systems: " + desc)
+                members, desc = _Tsk.list(path, kind)
+                label = "tsk" if kind == "raw" else "tsk+" + kind
+                self.last = (label, "file systems: " + desc)
                 return members
-            except diskimage.ImageError:
-                if not self.seven.available():
-                    raise
-        self.last = ("7zip", "")
+            except diskimage.ImageError as e:
+                err = e
+        self._fallback(path, err)
+        self.last = ("7zip", "The Sleuth Kit could not read it: %s" % err if err else "")
         return list(self.seven.list(path))
 
     def streams(self, path, wanted=None):
-        if diskimage.have_tsk():
+        kind, err = self.kind(path), None
+        if kind:
             try:
-                yield from _Tsk.streams(path, False, wanted)
+                yield from _Tsk.streams(path, kind, wanted)
                 return
-            except diskimage.ImageError:
-                if not self.seven.available():
-                    raise
+            except diskimage.ImageError as e:
+                err = e
+        self._fallback(path, err)
         yield from self.seven.streams(path, wanted)
 
 
@@ -388,7 +418,7 @@ class SingleBackend:
         fmt = self._fmt(path)
         if self.as_disk(path, fmt):
             try:
-                members, desc = _Tsk.list(path, True)
+                members, desc = _Tsk.list(path, "gzip")
                 self.last = ("tsk+gzip-index", "compressed disk image; file systems: " + desc)
                 return members
             except diskimage.ImageError as err:
@@ -407,7 +437,7 @@ class SingleBackend:
         fmt = self._fmt(path)
         if self.as_disk(path, fmt):
             try:
-                yield from _Tsk.streams(path, True, wanted)
+                yield from _Tsk.streams(path, "gzip", wanted)
                 return
             except diskimage.ImageError:
                 pass
@@ -438,9 +468,14 @@ def open_member(path, fmt, inner):
                 return z.read(want)
             except KeyError:
                 return None
-    if diskimage.have_tsk() and (fmt == "disk" or (fmt == "gz" and SingleBackend().as_disk(path, fmt))):
+    kind = None
+    if fmt in ("disk", "image"):
+        kind = DiskBackend.kind(path)
+    elif fmt == "gz" and SingleBackend().as_disk(path, fmt):
+        kind = "gzip"
+    if kind:
         try:
-            return _Tsk.open_member(path, fmt == "gz", want)
+            return _Tsk.open_member(path, kind, want)
         except diskimage.ImageError:
             pass
     b = backend_for(fmt)
@@ -464,13 +499,19 @@ def missing_backend_hint(fmt):
 # ----------------------------------------------------------------------------------------
 
 def _containers(con, paths=None, cfg=None):
-    rows = con.execute("SELECT path, name, size, mtime FROM files ORDER BY path").fetchall()
+    rows = con.execute("SELECT path, dir, name, size, mtime FROM files ORDER BY path").fetchall()
     sel = set(os.path.abspath(p) for p in paths) if paths else None
     min_single = (cfg or DEFAULTS)["archive_single_min_mb"] * 1024 * 1024
-    for path, name, size, mtime in rows:
+    vmdks = {(d, name.lower()) for _, d, name, _, _ in rows if name.lower().endswith((".vmdk", ".000"))}
+    for path, d, name, size, mtime in rows:
         fmt = container_format(name)
         if not fmt or (sel is not None and path not in sel):
             continue
+        m = VMDK_EXTENT.match(name) if name.lower().endswith(".vmdk") else None
+        if m and (d, (m.group(1) + ".vmdk").lower()) in vmdks:
+            continue  # an extent (disk-flat.vmdk, disk-s001.vmdk): read through its descriptor
+        if name.lower().endswith(".001") and (d, name.lower()[:-3] + "000") in vmdks:
+            continue  # the pieces start at .000
         # Small single compressed files are mostly logs and manual pages: not worth a container,
         # unless asked for by path or they hold a disk image or an archive (disk.dd.gz).
         if fmt in SINGLE and sel is None and (size or 0) < min_single and \
@@ -519,6 +560,13 @@ def list_containers(con, cfg, paths=None, force=False, deep=False):
     deferred unless deep=True: listing them means decompressing them once, in memory."""
     max_stream = cfg["archive_stream_max_gb"] * 1024 ** 3
     done = {r[0]: r[1] for r in con.execute("SELECT path, status FROM containers")}
+    # Images that 7-Zip listed before The Sleuth Kit could read them (it only sees their partitions):
+    # listed again, now with the files inside.
+    for path, fmt in con.execute("SELECT path, format FROM containers WHERE backend = '7zip' "
+                                 "AND format IN ('image', 'disk') AND COALESCE(note, '') NOT LIKE "
+                                 "'The Sleuth Kit could not%'").fetchall():
+        if DiskBackend.kind(path):
+            done.pop(path, None)
     todo = [c for c in _containers(con, paths, cfg) if force or done.get(c[0]) not in ("listed", "inspected")]
     prog = Progress()
     stats = {}

@@ -129,3 +129,26 @@ def mbr_disk(partitions, start=2048):
     for at, fs in body:
         disk[at * SECTOR:at * SECTOR + len(fs)] = fs
     return bytes(disk)
+
+
+def vdi(disk, block=1024 * 1024):
+    """A dynamic VirtualBox VDI holding `disk`; all-zero blocks are left unallocated."""
+    n = (len(disk) + block - 1) // block
+    blocks, bmap = [], []
+    for i in range(n):
+        b = disk[i * block:(i + 1) * block].ljust(block, b"\0")
+        if b.count(0) == block:
+            bmap.append(0xFFFFFFFF)
+        else:
+            bmap.append(len(blocks))
+            blocks.append(b)
+    off_blocks = 0x200
+    off_data = (off_blocks + 4 * n + SECTOR - 1) // SECTOR * SECTOR
+    h = bytearray(off_blocks)
+    h[0:40] = b"<<< Oracle VM VirtualBox Disk Image >>>\n"
+    struct.pack_into("<II", h, 0x40, 0xBEDA107F, 0x00010001)
+    struct.pack_into("<III", h, 0x48, 0x180, 1, 0)
+    struct.pack_into("<II", h, 0x154, off_blocks, off_data)
+    struct.pack_into("<QIIII", h, 0x170, len(disk), block, 0, n, len(blocks))
+    table = struct.pack("<%dI" % n, *bmap)
+    return bytes(h) + table.ljust(off_data - off_blocks, b"\0") + b"".join(blocks)

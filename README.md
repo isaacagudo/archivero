@@ -33,7 +33,7 @@
 | 🗜️ **Old software** | Folders of installers, ISOs and `.app` bundles that nobody has touched in years |
 | 🖥️ **Old computers** | Recognizes copied Windows, macOS and Linux drives and profiles, **even partial copies**, keeps personal files apart from system files, and says where they came from: *"Windows XP Service Pack 3, probably a Dell laptop (Latitude D630), personal files from 2006–2008"*. The exact version comes from the drive itself (registry, `SystemVersion.plist`, `os-release`) when it is there |
 | 🔎 **Known software** | Recognizes OS and program files **by content**, even copied out of place, with the public NSRL and CIRCL hashlookup sets, **offline** |
-| 🗃️ **Archives and disk images** | Looks inside zip, tar, 7z, rar, ISO, DMG, VMDK and whole-drive images, even **gzip-compressed** (`disk.dd.gz`), **without extracting them** or needing free space, and tells you whether a backup zip is already extracted somewhere else |
+| 🗃️ **Archives and disk images** | Looks inside zip, tar, 7z, rar, ISO, whole-drive images (even **gzip-compressed** `disk.dd.gz`) and virtual machine disks (VMDK, VHD, QCOW2, VDI), **without extracting them** or needing free space, and tells you whether a backup zip is already extracted somewhere else |
 | 👯 **Duplicates** | Confirmed by content in two passes, with a sensible rule for which copy to keep |
 | 🧹 **Junk** | `.DS_Store`, `Thumbs.db`, network trash folders, caches and regenerable dependencies |
 
@@ -83,8 +83,8 @@ That confirms or rules out the matches: an archive is only proposed for cleanup 
 | zip, tar, tar.gz/bz2/xz | Python standard library (built in) |
 | a single compressed file: x.gz, x.bz2, x.xz | Python standard library (built in): one member, the file inside |
 | 7z, rar, cab, iso, xar, cpio | [`libarchive-c`](https://pypi.org/project/libarchive-c/) (`pip install ".[archives]"`) or 7-Zip |
-| raw disk images (dd, img, raw), also gzip-compressed (dd.gz) | [The Sleuth Kit](https://www.sleuthkit.org/) through `pytsk3`, plus `indexed_gzip` for .gz (`pip install ".[images]"`): partitions (MBR, GPT) and NTFS, FAT, exFAT, ext, HFS+ |
-| dmg, vmdk, vhd/vhdx, vdi, qcow2, wim | [7-Zip](https://www.7-zip.org/) command line (`brew install sevenzip`, `apt install 7zip`) |
+| disk images: raw (dd, img, raw, pieces .001…), gzip-compressed (dd.gz), VMDK, VHD/VHDX, QCOW2, VDI, E01 | [The Sleuth Kit](https://www.sleuthkit.org/) through `pytsk3`, with `indexed_gzip` for .gz and the [libyal](https://github.com/libyal) readers for VMDK, VHD, QCOW2 and E01 (`pip install ".[images]"`): partitions (MBR, GPT) and NTFS, FAT, exFAT, ext, HFS+ |
+| dmg, wim (and the images above when their reader is missing) | [7-Zip](https://www.7-zip.org/) command line (`brew install sevenzip`, `apt install 7zip`): partitions only for disk images |
 
 A **gzip-compressed drive image** has no random access, so the first time it is opened
 archivero decompresses it once, in memory, and keeps a small **seek index** (about 1 MB per
@@ -201,8 +201,9 @@ code = ["cairo", "move"]
 
 Optional extras: `pillow` (EXIF dates, `--exif`, and the media index), `pillow-heif`
 (HEIC photos in the media index), `mutagen` (audio tags, `--tags`), `libarchive-c` and
-7-Zip (more archive and disk image formats), `pytsk3` and `indexed_gzip` (files inside raw and
-gzip-compressed disk images, `pip install ".[images]"`) and ffmpeg (video duration with
+7-Zip (more archive and disk image formats), `pytsk3`, `indexed_gzip` and the libyal readers
+(files inside raw, gzip-compressed and virtual machine disk images, `pip install ".[images]"`) and
+ffmpeg (video duration with
 `--probe-video`; video metadata and thumbnails in the media index).
 
 ## 🔌 Extensible

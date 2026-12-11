@@ -40,7 +40,7 @@
 | `scanner.py` | Iterative walk with `os.scandir`; applies detectors and stores files |
 | `dupes.py` | Size → quick hash (first and last 64 KB) → full BLAKE2b, in parallel |
 | `archives.py` | List and hash archive / disk image members without extracting (zip, tar, single compressed files, libarchive, disk image and 7-Zip backends) |
-| `diskimage.py` | Raw and gzip-compressed disk images opened in place: seek index for gzip, partitions and file systems through The Sleuth Kit |
+| `diskimage.py` | Disk images opened in place: sources for raw, split, gzip (seek index), VDI, and VMDK/VHD/QCOW2/E01 (libyal); partitions and file systems through The Sleuth Kit |
 | `layouts.py` | OS layout knowledge as data: scored markers, zone rules, provenance clues |
 | `zones.py` | Rebuilds the folder tree, detects drives and profiles (partial copies too), assigns zones, describes sources |
 | `analysis.py` | Per-folder aggregates, units, zones and sources, duplicates, cleanup proposals, folder labels |
@@ -173,13 +173,20 @@ and disk images.
 
 ### Disk images (`diskimage.py`, [ADR 0009](adr/0009-disk-images-in-place.md))
 
-- **Raw images** (`dd`, `raw`, `img`, `dsk`) are opened read-only and handed to The Sleuth
-  Kit (`pytsk3`) through a small image class with a 64 MiB read cache. It reads the
+- **Sources.** Each image kind becomes the bytes of a disk (`read_at`, `size`), read-only:
+  raw files (`dd`, `raw`, `img`, `dsk`); raw images cut in pieces (`x.dd.001`…, only the first
+  piece is a container); gzip streams through a seek index (below); VirtualBox VDI through its
+  block map; VMDK (sparse, stream-optimized, flat, split, snapshots through their parent),
+  VHD/VHDX, QCOW2 and EWF `.E01` through the libyal bindings. VMDK extents next to their
+  descriptor are not containers. Images that 7-Zip listed before a reader was installed are
+  listed again.
+- **File systems.** The source is handed to The Sleuth Kit (`pytsk3`) through a small image
+  class with a 64 MiB read cache. It reads the
   partition table (MBR, GPT, Apple, BSD) and each file system it knows (NTFS, FAT, exFAT,
   ext2/3/4, HFS+, ISO 9660, UFS). Members are the allocated files and folders; deleted
   entries, virtual files and NTFS metadata (`$MFT`…) are left out. With more than one file
   system, member paths start with `p<n>-<type>/`. Without pytsk3, or when it cannot read
-  the image, 7-Zip is used as before.
+  the image, 7-Zip is used as before (it is also the only reader for DMG and WIM).
 - **Single compressed files** (`x.gz`, `x.bz2`, `x.xz`) are containers with one member, the
   file inside, from `archive_single_min_mb` (1 MB) up or when the inner name is itself a
   container. If the first 64 KiB of a gzip stream look like a disk (boot sector or MBR

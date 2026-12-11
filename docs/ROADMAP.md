@@ -79,8 +79,10 @@ and installers put there. Design in [`OS_LAYOUTS.md`](OS_LAYOUTS.md).
 - [ ] Nested archives (a zip inside a zip inside an ISO), up to a configurable depth
 - [x] Partitioned raw images (`dd` with MBR/GPT, NTFS/FAT/ext/HFS+) through pytsk3, also
       gzip-compressed (v0.2, ADR 0009)
-- [ ] Forensic and split formats (E01, `.001`), APFS, bz2/xz/zstd-compressed images
-      (no seek index today)
+- [x] VMDK (sparse, stream-optimized, flat, split, snapshots), VHD/VHDX, QCOW2, VDI, E01 and
+      raw images in pieces (`.001`), all read in place (ADR 0009)
+- [ ] APFS, encrypted volumes, DMG/WIM contents, bz2/xz/zstd-compressed images (no seek
+      index today)
 - [ ] Classify members by content when they are inspected (EXIF dates, video
       duration), not only by name
 - [ ] `archives extract`: extract only selected members, or only what is missing
