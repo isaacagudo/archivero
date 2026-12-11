@@ -116,23 +116,28 @@ def write_csvs(an, out):
         w = csv.writer(f)
         w.writerow(["path", "format", "backend", "status", "files", "uncompressed_bytes", "main_content",
                     "found_on_disk_share", "confidence", "extracted_at", "personal_files",
-                    "personal_files_not_on_disk", "suggestion", "what_it_looks_like", "note"])
+                    "personal_files_not_on_disk", "known_files", "known_bytes", "suggestion",
+                    "what_it_looks_like", "note"])
         for c in sorted(an.containers.values(), key=lambda c: c["path"]):
             top = sorted(c["sz"].items(), key=lambda kv: -kv[1])[:4]
             w.writerow([an.rel(c["path"]), c["format"], c["backend"] or "", c["status"], c["files"], c["size"],
                         "; ".join("%s: %d" % (k, c["cnt"][k]) for k, _ in top),
                         "%.2f" % c["found_share"], c["confidence"],
                         an.rel(c["extracted_at"]) if c["extracted_at"] else "", c["personal"],
-                        sum(c["personal_missing"].values()), c["suggestion"], c.get("hint", ""), c["note"]])
+                        sum(c["personal_missing"].values()), c["known"], c["known_bytes"], c["suggestion"],
+                        c.get("hint", ""), c["note"]])
 
     with open(os.path.join(out, "archive_members.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["container", "inner_path", "category", "zone", "bytes", "date", "crc32", "hash", "encrypted"])
-        for row in an.con.execute("SELECT container, inner_path, category, size, date_best, crc32, full_hash, "
-                                  "encrypted FROM members WHERE is_dir=0 ORDER BY container, inner_path"):
+        w.writerow(["container", "inner_path", "category", "zone", "bytes", "date", "crc32", "hash", "encrypted",
+                    "known"])
+        for row in an.con.execute("SELECT m.container, m.inner_path, m.category, m.size, m.date_best, m.crc32, "
+                                  "m.full_hash, m.encrypted, k.status, k.source FROM members m "
+                                  "LEFT JOIN known k ON k.hash = m.full_hash "
+                                  "WHERE m.is_dir=0 ORDER BY m.container, m.inner_path"):
             zone = an.member_zone.get((row[0], row[1].replace("\\", "/")), "")
             w.writerow([an.rel(row[0]), row[1], row[2] or "", zone] + [x if x is not None else "" for x in row[3:7]]
-                       + ["yes" if row[7] else ""])
+                       + ["yes" if row[7] else "", known_cell((row[8], row[9]) if row[8] else None)])
 
     with open(os.path.join(out, "units.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -366,6 +371,9 @@ def write_html(an, out, depth):
                     "%s %d" % kv for kv in c["personal_missing"].most_common(4))))
             if c.get("hint"):
                 sug += "<br><span class='muted'>%s</span>" % E(c["hint"])
+            if c.get("known"):
+                sug += "<br><span class='muted'>%d known OS or software files (%s)</span>" % (
+                    c["known"], human(c["known_bytes"]))
             if c["note"]:
                 sug += "<br><span class='muted'>%s</span>" % E(c["note"])
             a("<tr><td>%s <span class='muted'>%s</span></td><td class='n'>%d</td><td class='n'>%s</td>"

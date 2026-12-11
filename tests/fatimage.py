@@ -1,0 +1,131 @@
+"""Tiny FAT16 disk images built in pure Python, for tests (no mkfs, no mounting).
+
+Only what the tests need: 8.3 names, folders at any depth, files stored in contiguous
+clusters, and an optional MBR partition table around the file system.
+"""
+
+import struct
+
+SECTOR = 512
+
+
+def _short(name):
+    base, _, ext = name.upper().partition(".")
+    assert 0 < len(base) <= 8 and len(ext) <= 3, "8.3 names only: %r" % name
+    return base.ljust(8).encode("ascii") + ext.ljust(3).encode("ascii")
+
+
+def _entry(name, attr, cluster, size, date=(2009, 7, 14, 10, 30, 0)):
+    raw = name.encode("ascii").ljust(11) if name in (".", "..") else _short(name)
+    y, mo, d, h, mi, s = date
+    fdate = ((y - 1980) << 9) | (mo << 5) | d
+    ftime = (h << 11) | (mi << 5) | (s // 2)
+    return struct.pack("<11sBBBHHHHHHHI", raw, attr, 0, 0, ftime, fdate, fdate, 0, ftime, fdate,
+                       cluster, size)
+
+
+def fat16(files, sectors=16384):
+    """A FAT16 file system as bytes. files: {"DIR/SUB/NAME.EXT": bytes}."""
+    spc, reserved, nfats, root_entries = 1, 1, 2, 512
+    clusters_est = sectors
+    fat_sectors = (clusters_est * 2 + SECTOR - 1) // SECTOR
+    root_sectors = root_entries * 32 // SECTOR
+    data_start = reserved + nfats * fat_sectors + root_sectors
+    n_clusters = (sectors - data_start) // spc
+    assert 4085 <= n_clusters < 65525
+    cluster_bytes = spc * SECTOR
+
+    # Tree of folders
+    tree = {(): {}}
+    for path, data in files.items():
+        parts = tuple(path.split("/"))
+        for i in range(1, len(parts)):
+            tree.setdefault(parts[:i], {})
+            tree[parts[:i - 1]][parts[i - 1]] = parts[:i]
+        tree[parts[:-1]][parts[-1]] = data
+
+    fat = [0xFFF8, 0xFFFF]
+    data_area = {}
+    next_cluster = [2]
+
+    def alloc(payload):
+        n = max(1, (len(payload) + cluster_bytes - 1) // cluster_bytes)
+        first = next_cluster[0]
+        for i in range(n):
+            c = first + i
+            while len(fat) <= c:
+                fat.append(0)
+            fat[c] = c + 1 if i < n - 1 else 0xFFFF
+            data_area[c] = payload[i * cluster_bytes:(i + 1) * cluster_bytes].ljust(cluster_bytes, b"\0")
+        next_cluster[0] += n
+        return first
+
+    def write_dir(key, parent_cluster):
+        entries = tree[key]
+        # Folders need their cluster before their parent's entries are written.
+        n_entries = len(entries) + (2 if key else 0)
+        own = None
+        if key:
+            own = next_cluster[0]
+            alloc(b"\0" * max(n_entries * 32, 1))
+        body = b""
+        if key:
+            body += _entry(".", 0x10, own, 0) + _entry("..", 0x10, parent_cluster or 0, 0)
+        for name, val in sorted(entries.items()):
+            if isinstance(val, tuple):
+                sub = write_dir(val, own)
+                body += _entry(name, 0x10, sub, 0)
+            else:
+                c = alloc(val) if val else 0
+                body += _entry(name, 0x20, c, len(val))
+        if key:
+            first = own
+            n = max(1, (n_entries * 32 + cluster_bytes - 1) // cluster_bytes)
+            for i in range(n):
+                data_area[first + i] = body[i * cluster_bytes:(i + 1) * cluster_bytes].ljust(cluster_bytes, b"\0")
+            return own
+        return body
+
+    root = write_dir((), None)
+    assert len(root) <= root_entries * 32
+
+    boot = bytearray(SECTOR)
+    boot[0:3] = b"\xEB\x3C\x90"
+    boot[3:11] = b"MSWIN4.1"
+    struct.pack_into("<HBHBHHBHHHII", boot, 11, SECTOR, spc, reserved, nfats, root_entries, sectors, 0xF8,
+                     fat_sectors, 32, 64, 0, 0)
+    struct.pack_into("<BBBI11s8s", boot, 36, 0x80, 0, 0x29, 0x12345678, b"NO NAME    ", b"FAT16   ")
+    boot[510:512] = b"\x55\xAA"
+
+    fat_bytes = b"".join(struct.pack("<H", v) for v in fat).ljust(fat_sectors * SECTOR, b"\0")
+    img = bytearray(sectors * SECTOR)
+    img[0:SECTOR] = boot
+    for i in range(nfats):
+        off = (reserved + i * fat_sectors) * SECTOR
+        img[off:off + len(fat_bytes)] = fat_bytes
+    off = (reserved + nfats * fat_sectors) * SECTOR
+    img[off:off + len(root)] = root
+    for c, payload in data_area.items():
+        off = (data_start + (c - 2) * spc) * SECTOR
+        img[off:off + cluster_bytes] = payload
+    return bytes(img)
+
+
+def mbr_disk(partitions, start=2048):
+    """A disk with an MBR partition table: partitions is a list of file system images (bytes)."""
+    table = b""
+    body = []
+    lba = start
+    for fs in partitions:
+        n = len(fs) // SECTOR
+        table += struct.pack("<B3sB3sII", 0, b"\0\0\0", 0x06, b"\0\0\0", lba, n)
+        body.append((lba, fs))
+        lba += n + 2048
+    mbr = bytearray(SECTOR)
+    mbr[446:446 + len(table)] = table
+    mbr[510:512] = b"\x55\xAA"
+    disk = bytearray(lba * SECTOR)
+    disk[0:SECTOR] = mbr
+    for at, fs in body:
+        disk[at * SECTOR:at * SECTOR + len(fs)] = fs
+    return bytes(disk)

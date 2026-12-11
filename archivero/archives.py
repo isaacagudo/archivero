@@ -3,9 +3,11 @@
 Two levels:
 
 * list     Read only the index (zip central directory, 7z header, ISO directory,
-           7-Zip listing of a disk image). Cheap. Gives names, sizes, dates and,
-           for many formats, CRC32. Compressed tarballs have no index, so they
-           are only listed when smaller than `archive_stream_max_gb`.
+           file systems of a raw disk image, 7-Zip listing of other images).
+           Cheap. Gives names, sizes, dates and, for many formats, CRC32.
+           Compressed tarballs and compressed disk images have no index, so
+           they are only listed when smaller than `archive_stream_max_gb`, or
+           with deep=True (one decompression in memory).
 * inspect  Stream every member through BLAKE2b in memory (nothing is written to
            disk), so members can be compared exactly with files on disk.
 
@@ -13,11 +15,23 @@ Backends, tried in order for each format:
   zip, tar            -> Python standard library (always available)
   7z, rar, cab, iso,
   xar, cpio           -> libarchive-c (pip install libarchive-c), then 7-Zip CLI
+  dd, raw, img, dsk,
+  and gzip-compressed
+  disk images (dd.gz)  -> The Sleuth Kit (pip install pytsk3; indexed_gzip for .gz), then 7-Zip
+  gz, bz2, xz (one
+  compressed file)     -> Python standard library: one member, the file inside
   dmg, vmdk, vhd(x),
-  vdi, qcow2, wim, img-> 7-Zip CLI (7zz / 7z / 7za)
+  vdi, qcow2, wim      -> 7-Zip CLI (7zz / 7z / 7za)
+
+Every backend's streams(path, wanted=None) yields (Member, file object) for the members, or
+only for the inner paths in `wanted`; open_member() reads one member, with random access
+where the format allows it (zip, disk images).
 """
 
+import bz2
+import gzip
 import hashlib
+import lzma
 import os
 import shutil
 import subprocess
@@ -29,7 +43,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
+from . import diskimage
 from .categories import classify
+from .config import DEFAULTS
 from .dates import best_date, from_filename, ts_to_str
 from .util import Progress, human
 
@@ -40,8 +56,24 @@ TAR_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2", ".tar.xz
 FORMAT_BY_EXT = {
     "zip": "zip", "7z": "7z", "rar": "rar", "cab": "cab", "iso": "iso", "xar": "xar",
     "cpio": "cpio", "dmg": "image", "vmdk": "image", "vhd": "image", "vhdx": "image",
-    "vdi": "image", "qcow2": "image", "wim": "image", "img": "image", "toast": "iso",
+    "vdi": "image", "qcow2": "image", "wim": "image", "toast": "iso",
+    "dd": "disk", "raw": "disk", "img": "disk", "dsk": "disk",
+    "gz": "gz", "bz2": "bz2", "xz": "xz",
 }
+# One compressed file (not a tarball): a container with a single member, or a compressed disk image.
+SINGLE = {"gz": (".gz", gzip.open), "bz2": (".bz2", bz2.open), "xz": (".xz", lzma.open)}
+
+# Settings the backends use (seek-index folder for compressed images…); see configure().
+_cfg = dict(DEFAULTS)
+_progress = None
+
+
+def configure(cfg=None, progress=None):
+    """Give the backends the run's settings and a progress callback (for long index builds)."""
+    global _cfg, _progress
+    if cfg is not None:
+        _cfg = dict(DEFAULTS, **{k: v for k, v in cfg.items() if k in DEFAULTS})
+    _progress = progress
 
 
 def container_format(name):
@@ -51,6 +83,10 @@ def container_format(name):
         return "tar"
     ext = os.path.splitext(low)[1].lstrip(".")
     return FORMAT_BY_EXT.get(ext)
+
+
+def _wants(wanted, inner):
+    return wanted is None or inner.rstrip("/") in wanted
 
 
 @dataclass
@@ -87,12 +123,12 @@ class ZipBackend:
                 yield Member(i.filename.rstrip("/"), i.file_size, mt, "%08X" % i.CRC, i.is_dir(),
                              bool(i.flag_bits & 0x1))
 
-    def streams(self, path):
+    def streams(self, path, wanted=None):
         with zipfile.ZipFile(path) as z:
             for i in z.infolist():
                 m = Member(i.filename.rstrip("/"), i.file_size, None, "%08X" % i.CRC, i.is_dir(),
                            bool(i.flag_bits & 0x1))
-                if m.is_dir or m.encrypted:
+                if m.is_dir or m.encrypted or not _wants(wanted, m.inner_path):
                     continue
                 with z.open(i) as f:
                     yield m, f
@@ -113,10 +149,10 @@ class TarBackend:
             for ti in t:
                 yield Member(ti.name.rstrip("/"), ti.size if ti.isfile() else 0, ti.mtime, None, ti.isdir())
 
-    def streams(self, path):
+    def streams(self, path, wanted=None):
         with tarfile.open(path, "r|*") as t:
             for ti in t:
-                if not ti.isfile():
+                if not ti.isfile() or not _wants(wanted, ti.name):
                     continue
                 f = t.extractfile(ti)
                 if f is not None:
@@ -130,6 +166,8 @@ class _Blocks:
         self._it = iter(blocks)
 
     def read(self, n=-1):
+        if n is None or n < 0:  # everything left (read() for a whole member)
+            return b"".join(bytes(b) for b in self._it)
         try:
             return bytes(next(self._it))
         except StopIteration:
@@ -160,17 +198,17 @@ class LibarchiveBackend:
             for e in a:
                 yield Member(e.pathname.rstrip("/"), e.size or 0, e.mtime, None, e.isdir)
 
-    def streams(self, path):
+    def streams(self, path, wanted=None):
         with self._mod.file_reader(path) as a:
             for e in a:
-                if not e.isfile:
+                if not e.isfile or not _wants(wanted, e.pathname):
                     continue
                 yield Member(e.pathname, e.size or 0, e.mtime), _Blocks(e.get_blocks())
 
 
 class SevenZipBackend:
     name = "7zip"
-    formats = {"7z", "rar", "cab", "iso", "xar", "cpio", "image", "zip", "tar"}
+    formats = {"7z", "rar", "cab", "iso", "xar", "cpio", "image", "disk", "zip", "tar"}
 
     def __init__(self):
         self.exe = None
@@ -214,8 +252,8 @@ class SevenZipBackend:
             size = 0
         return Member(rec["Path"], size, mt, rec.get("CRC") or None, is_dir, rec.get("Encrypted") == "+")
 
-    def streams(self, path):
-        members = [m for m in self.list(path) if not m.is_dir and not m.encrypted]
+    def streams(self, path, wanted=None):
+        members = [m for m in self.list(path) if not m.is_dir and not m.encrypted and _wants(wanted, m.inner_path)]
         for m in members:
             p = subprocess.Popen([self.exe, "x", "-so", "-p-", path, m.inner_path], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -226,7 +264,161 @@ class SevenZipBackend:
                 p.wait()
 
 
-BACKENDS = [ZipBackend(), TarBackend(), LibarchiveBackend(), SevenZipBackend()]
+class _Tsk:
+    """Files inside a disk image through The Sleuth Kit (diskimage.py), read in disk order."""
+
+    @staticmethod
+    def list(path, compressed):
+        with diskimage.DiskImage(path, compressed, _cfg, _progress) as d:
+            members = [Member(inner, size, mtime, None, is_dir) for _, inner, _, size, mtime, is_dir in d.walk()]
+            return members, d.describe()
+
+    @staticmethod
+    def streams(path, compressed, wanted=None):
+        with diskimage.DiskImage(path, compressed, _cfg, _progress) as d:
+            todo = []
+            for v, inner, inode, size, mtime, is_dir in d.walk():
+                if not is_dir and _wants(wanted, inner):
+                    todo.append((d.location(v, inode), inner, v, inode, size, mtime))
+            todo.sort(key=lambda t: t[0])
+            for _, inner, v, inode, size, mtime in todo:
+                yield Member(inner, size, mtime), d.open_file(v, inode, size)
+
+    @staticmethod
+    def open_member(path, compressed, inner):
+        with diskimage.DiskImage(path, compressed, _cfg, _progress) as d:
+            return d.read_path(inner.rstrip("/"))
+
+
+class DiskBackend:
+    """Raw disk images (dd, img…): The Sleuth Kit when installed and it reads the image, else 7-Zip."""
+
+    name = "tsk"
+    formats = {"disk"}
+
+    def __init__(self):
+        self.seven = SevenZipBackend()
+
+    def available(self):
+        return diskimage.have_tsk() or self.seven.available()
+
+    def indexed(self, fmt, path):
+        return True
+
+    def list(self, path):
+        if diskimage.have_tsk():
+            try:
+                members, desc = _Tsk.list(path, False)
+                self.last = ("tsk", "file systems: " + desc)
+                return members
+            except diskimage.ImageError:
+                if not self.seven.available():
+                    raise
+        self.last = ("7zip", "")
+        return list(self.seven.list(path))
+
+    def streams(self, path, wanted=None):
+        if diskimage.have_tsk():
+            try:
+                yield from _Tsk.streams(path, False, wanted)
+                return
+            except diskimage.ImageError:
+                if not self.seven.available():
+                    raise
+        yield from self.seven.streams(path, wanted)
+
+
+class SingleBackend:
+    """One compressed file (x.gz, x.bz2, x.xz): one member, the file inside, streamed.
+
+    A gzip-compressed disk image (disk.dd.gz) is recognized by its first bytes and read with
+    The Sleuth Kit through a seek index (diskimage.GzipImage): its members are the files
+    inside its file systems. Listing it needs one full decompression the first time (it
+    builds the index); with the index saved, later commands go straight to what they read.
+    """
+
+    name = "single"
+    formats = set(SINGLE)
+
+    def available(self):
+        return True
+
+    @staticmethod
+    def inner_name(path, fmt):
+        base = os.path.basename(path)
+        suffix = SINGLE[fmt][0]
+        return base[:-len(suffix)] if base.lower().endswith(suffix) and len(base) > len(suffix) else base + ".out"
+
+    @staticmethod
+    def disk_kind(path, fmt):
+        """What the start of the stream looks like when it is a disk or file system image, else None."""
+        try:
+            with SINGLE[fmt][1](path, "rb") as f:
+                return diskimage.looks_like_disk(f.read(diskimage.HEAD))
+        except (OSError, EOFError, lzma.LZMAError):
+            return None
+
+    def as_disk(self, path, fmt):
+        return fmt == "gz" and diskimage.have_tsk() and diskimage.have_indexed_gzip() and \
+            bool(self.disk_kind(path, fmt))
+
+    def indexed(self, fmt, path):
+        # A compressed disk image without a saved seek index needs a full decompression to be listed.
+        if self.as_disk(path, fmt):
+            idx = diskimage._index_path(_cfg, path)
+            return bool(idx and os.path.isfile(idx))
+        return True
+
+    @staticmethod
+    def _gzip_size(path):
+        """gzip's ISIZE (size mod 4 GiB): trusted only when it cannot have wrapped."""
+        try:
+            csize = os.path.getsize(path)
+            with open(path, "rb") as f:
+                f.seek(-4, os.SEEK_END)
+                isize = int.from_bytes(f.read(4), "little")
+            return isize if csize < 4 * 1024 ** 3 and isize >= csize // 1032 else 0
+        except OSError:
+            return 0
+
+    def _fmt(self, path):
+        return container_format(os.path.basename(path))
+
+    def list(self, path):
+        fmt = self._fmt(path)
+        if self.as_disk(path, fmt):
+            try:
+                members, desc = _Tsk.list(path, True)
+                self.last = ("tsk+gzip-index", "compressed disk image; file systems: " + desc)
+                return members
+            except diskimage.ImageError as err:
+                note = "looks like a disk image, but: %s" % err
+        else:
+            note = ""
+            if fmt == "gz" and self.disk_kind(path, fmt):
+                note = "compressed disk image: install pytsk3 and indexed_gzip (pip install \"archivero[images]\"), " \
+                       "then 'archivero archives list --force' on it, to list the files inside"
+        self.last = (fmt, note)
+        st = os.stat(path)
+        size = self._gzip_size(path) if fmt == "gz" else 0
+        return [Member(self.inner_name(path, fmt), size, st.st_mtime)]
+
+    def streams(self, path, wanted=None):
+        fmt = self._fmt(path)
+        if self.as_disk(path, fmt):
+            try:
+                yield from _Tsk.streams(path, True, wanted)
+                return
+            except diskimage.ImageError:
+                pass
+        inner = self.inner_name(path, fmt)
+        if not _wants(wanted, inner):
+            return
+        with SINGLE[fmt][1](path, "rb") as f:
+            yield Member(inner, 0, None), f
+
+
+BACKENDS = [ZipBackend(), TarBackend(), LibarchiveBackend(), DiskBackend(), SingleBackend(), SevenZipBackend()]
 
 
 def backend_for(fmt):
@@ -236,9 +428,34 @@ def backend_for(fmt):
     return None
 
 
+def open_member(path, fmt, inner):
+    """Bytes of one member, or None if it is not there. Random access for zip and disk images; other
+    formats are streamed up to the member."""
+    want = inner.rstrip("/")
+    if fmt == "zip":
+        with zipfile.ZipFile(path) as z:
+            try:
+                return z.read(want)
+            except KeyError:
+                return None
+    if diskimage.have_tsk() and (fmt == "disk" or (fmt == "gz" and SingleBackend().as_disk(path, fmt))):
+        try:
+            return _Tsk.open_member(path, fmt == "gz", want)
+        except diskimage.ImageError:
+            pass
+    b = backend_for(fmt)
+    if b is None:
+        return None
+    for m, f in b.streams(path, {want}):
+        if m.inner_path.rstrip("/") == want:
+            return f.read()
+    return None
+
+
 def missing_backend_hint(fmt):
-    if fmt == "image":
-        return "install 7-Zip (macOS: brew install sevenzip · Debian/Ubuntu: apt install 7zip)"
+    if fmt in ("image", "disk"):
+        return "install 7-Zip (macOS: brew install sevenzip · Debian/Ubuntu: apt install 7zip), " \
+               "or pip install \"archivero[images]\" for raw disk images"
     return "pip install libarchive-c, or install 7-Zip"
 
 
@@ -246,13 +463,20 @@ def missing_backend_hint(fmt):
 # Listing and inspection
 # ----------------------------------------------------------------------------------------
 
-def _containers(con, paths=None):
+def _containers(con, paths=None, cfg=None):
     rows = con.execute("SELECT path, name, size, mtime FROM files ORDER BY path").fetchall()
     sel = set(os.path.abspath(p) for p in paths) if paths else None
+    min_single = (cfg or DEFAULTS)["archive_single_min_mb"] * 1024 * 1024
     for path, name, size, mtime in rows:
         fmt = container_format(name)
-        if fmt and (sel is None or path in sel):
-            yield path, name, size or 0, mtime, fmt
+        if not fmt or (sel is not None and path not in sel):
+            continue
+        # Small single compressed files are mostly logs and manual pages: not worth a container,
+        # unless asked for by path or they hold a disk image or an archive (disk.dd.gz).
+        if fmt in SINGLE and sel is None and (size or 0) < min_single and \
+                not container_format(SingleBackend.inner_name(name, fmt)):
+            continue
+        yield path, name, size or 0, mtime, fmt
 
 
 def _save_members(con, cpath, members):
@@ -288,33 +512,41 @@ def _set_container(con, path, fmt, backend, status, n=None, nd=None, total=None,
                 (path, fmt, backend, status, n, nd, total, note, time.time()))
 
 
-def list_containers(con, cfg, paths=None, force=False):
-    """Read the index of every archive / disk image in the inventory (no extraction)."""
+def list_containers(con, cfg, paths=None, force=False, deep=False):
+    """Read the index of every archive / disk image in the inventory (no extraction).
+
+    Archives without an index (tar.gz, compressed disk images) above archive_stream_max_gb are
+    deferred unless deep=True: listing them means decompressing them once, in memory."""
     max_stream = cfg["archive_stream_max_gb"] * 1024 ** 3
     done = {r[0]: r[1] for r in con.execute("SELECT path, status FROM containers")}
-    todo = [c for c in _containers(con, paths) if force or done.get(c[0]) not in ("listed", "inspected")]
+    todo = [c for c in _containers(con, paths, cfg) if force or done.get(c[0]) not in ("listed", "inspected")]
     prog = Progress()
     stats = {}
     for i, (path, name, size, mtime, fmt) in enumerate(todo, 1):
         prog.show("Listing %d/%d · %s" % (i, len(todo), name))
+        configure(cfg, lambda msg, i=i: prog.show("Listing %d/%d · %s" % (i, len(todo), msg)))
         b = backend_for(fmt)
         if b is None:
             status, note = "unsupported", missing_backend_hint(fmt)
             _set_container(con, path, fmt, None, status, note=note)
-        elif not b.indexed(fmt, path) and size > max_stream:
-            status, note = "deferred", "no index: listing needs full decompression (%s); use 'inspect'" % human(size)
+        elif not deep and not b.indexed(fmt, path) and size > max_stream:
+            status, note = "deferred", "no index: listing needs one full decompression in memory (%s); " \
+                                       "use 'archives list --deep' or 'inspect'" % human(size)
             _set_container(con, path, fmt, b.name, status, note=note)
         else:
+            b.last = None
             try:
                 n, nd, total, enc = _save_members(con, path, b.list(path))
                 status = "listed"
-                note = "some members are encrypted" if enc else ""
-                _set_container(con, path, fmt, b.name, status, n, nd, total, note)
+                bname, note = getattr(b, "last", None) or (b.name, "")
+                note = "; ".join(filter(None, [note, "some members are encrypted" if enc else ""]))
+                _set_container(con, path, fmt, bname, status, n, nd, total, note)
             except Exception as err:  # corrupt or unreadable archive
                 status = "error"
                 _set_container(con, path, fmt, b.name, status, note=str(err)[:300])
         stats[status] = stats.get(status, 0) + 1
         con.commit()
+    configure(cfg)
     prog.done("Archives and disk images: %d processed (%s)." % (
         len(todo), ", ".join("%s %d" % kv for kv in sorted(stats.items())) or "nothing new"))
 
@@ -333,10 +565,11 @@ def inspect_containers(con, cfg, paths=None, suggested=False, everything=False):
             return
     elif not paths and not everything:
         sys.exit("Say which archives to inspect: give paths, --suggested or --all.")
-    targets = list(_containers(con, paths))
+    targets = list(_containers(con, paths, cfg))
     prog = Progress()
     total_bytes = 0
     for i, (path, name, size, mtime, fmt) in enumerate(targets, 1):
+        configure(cfg, lambda msg, i=i: prog.show("Inspecting %d/%d · %s" % (i, len(targets), msg)))
         b = backend_for(fmt)
         if b is None:
             _set_container(con, path, fmt, None, "unsupported", note=missing_backend_hint(fmt))
@@ -344,26 +577,36 @@ def inspect_containers(con, cfg, paths=None, suggested=False, everything=False):
         try:
             listed = con.execute("SELECT status FROM containers WHERE path=?", (path,)).fetchone()
             if not listed or listed[0] not in ("listed", "inspected"):
+                b.last = None
                 n, nd, total, enc = _save_members(con, path, b.list(path))
-                _set_container(con, path, fmt, b.name, "listed", n, nd, total)
+                bname, note = getattr(b, "last", None) or (b.name, "")
+                _set_container(con, path, fmt, bname, "listed", n, nd, total, note)
             for m, f in b.streams(path):
                 if m.size and m.size > max_member:
                     continue
                 h = hashlib.blake2b(digest_size=20)
+                read = 0
                 while True:
                     chunk = f.read(CHUNK)
                     if not chunk:
                         break
                     h.update(chunk)
+                    read += len(chunk)
                     total_bytes += len(chunk)
                     prog.show("Inspecting %d/%d · %s · %s read · %.1f MB/s" % (
                         i, len(targets), name, human(total_bytes), total_bytes / 1048576 / max(prog.elapsed(), .001)))
-                con.execute("UPDATE members SET full_hash=? WHERE container=? AND inner_path=?",
-                            (h.hexdigest(), path, m.inner_path.rstrip("/")))
+                    if read > max_member:
+                        break
+                if read > max_member:
+                    continue
+                # Single compressed files (x.bz2) do not record their size: it is known once read.
+                con.execute("UPDATE members SET full_hash=?, size=CASE WHEN size>0 THEN size ELSE ? END "
+                            "WHERE container=? AND inner_path=?", (h.hexdigest(), read, path, m.inner_path.rstrip("/")))
             con.execute("UPDATE containers SET status='inspected', inspected_at=? WHERE path=?", (time.time(), path))
         except Exception as err:
             con.execute("UPDATE containers SET status='error', note=? WHERE path=?", (str(err)[:300], path))
         con.commit()
+    configure(cfg)
     prog.done("Inspected %d archives (%s decompressed in memory)." % (len(targets), human(total_bytes)))
 
     # Hash the files on disk that could match an inspected member, so matches are exact.

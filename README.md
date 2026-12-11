@@ -33,7 +33,7 @@
 | 🗜️ **Old software** | Folders of installers, ISOs and `.app` bundles that nobody has touched in years |
 | 🖥️ **Old computers** | Recognizes copied Windows, macOS and Linux drives and profiles, **even partial copies**, keeps personal files apart from system files, and says where they came from: *"Windows XP Service Pack 3, probably a Dell laptop (Latitude D630), personal files from 2006–2008"*. The exact version comes from the drive itself (registry, `SystemVersion.plist`, `os-release`) when it is there |
 | 🔎 **Known software** | Recognizes OS and program files **by content**, even copied out of place, with the public NSRL and CIRCL hashlookup sets, **offline** |
-| 🗃️ **Archives and disk images** | Looks inside zip, tar, 7z, rar, ISO, DMG, VMDK… **without extracting them**, and tells you whether a backup zip is already extracted somewhere else |
+| 🗃️ **Archives and disk images** | Looks inside zip, tar, 7z, rar, ISO, DMG, VMDK and whole-drive images, even **gzip-compressed** (`disk.dd.gz`), **without extracting them** or needing free space, and tells you whether a backup zip is already extracted somewhere else |
 | 👯 **Duplicates** | Confirmed by content in two passes, with a sensible rule for which copy to keep |
 | 🧹 **Junk** | `.DS_Store`, `Thumbs.db`, network trash folders, caches and regenerable dependencies |
 
@@ -62,6 +62,7 @@ open report/report.html
 
 ```bash
 archivero archives list    --db nas.db               # read indexes only: names, sizes, dates, CRC32
+archivero archives list    --db nas.db --deep        # also big tar.gz and compressed disk images (one read)
 archivero archives inspect --db nas.db --suggested   # hash members in memory, only where it pays off
 ```
 
@@ -80,8 +81,16 @@ That confirms or rules out the matches: an archive is only proposed for cleanup 
 | Formats | Backend |
 |---|---|
 | zip, tar, tar.gz/bz2/xz | Python standard library (built in) |
+| a single compressed file: x.gz, x.bz2, x.xz | Python standard library (built in): one member, the file inside |
 | 7z, rar, cab, iso, xar, cpio | [`libarchive-c`](https://pypi.org/project/libarchive-c/) (`pip install ".[archives]"`) or 7-Zip |
-| dmg, vmdk, vhd/vhdx, vdi, qcow2, wim, img | [7-Zip](https://www.7-zip.org/) command line (`brew install sevenzip`, `apt install 7zip`) |
+| raw disk images (dd, img, raw), also gzip-compressed (dd.gz) | [The Sleuth Kit](https://www.sleuthkit.org/) through `pytsk3`, plus `indexed_gzip` for .gz (`pip install ".[images]"`): partitions (MBR, GPT) and NTFS, FAT, exFAT, ext, HFS+ |
+| dmg, vmdk, vhd/vhdx, vdi, qcow2, wim | [7-Zip](https://www.7-zip.org/) command line (`brew install sevenzip`, `apt install 7zip`) |
+
+A **gzip-compressed drive image** has no random access, so the first time it is opened
+archivero decompresses it once, in memory, and keeps a small **seek index** (about 1 MB per
+GiB of image, in `~/.cache/archivero/gzindex`). From then on any file inside is reached
+directly, and `inspect` reads members in the order they sit on the image. Nothing of the
+image is ever written to disk. Details in [ADR 0009](docs/adr/0009-disk-images-in-place.md).
 
 ### Photo and video index
 
@@ -104,6 +113,7 @@ images are **flagged, not removed**. It is resumable, like everything else, and 
 ```bash
 curl -O https://cra.circl.lu/hashlookup/hashlookup-full.bloom   # once, about 1 GB
 archivero known --db nas.db --bloom hashlookup-full.bloom          # and/or --nsrl RDS_modern_minimal.db
+archivero known --db nas.db --bloom hashlookup-full.bloom --archives   # also inside archives and disk images
 ```
 
 `known` computes the SHA-1 of the files that could be software (programs, libraries,
@@ -191,7 +201,8 @@ code = ["cairo", "move"]
 
 Optional extras: `pillow` (EXIF dates, `--exif`, and the media index), `pillow-heif`
 (HEIC photos in the media index), `mutagen` (audio tags, `--tags`), `libarchive-c` and
-7-Zip (more archive and disk image formats) and ffmpeg (video duration with
+7-Zip (more archive and disk image formats), `pytsk3` and `indexed_gzip` (files inside raw and
+gzip-compressed disk images, `pip install ".[images]"`) and ffmpeg (video duration with
 `--probe-video`; video metadata and thumbnails in the media index).
 
 ## 🔌 Extensible
@@ -205,9 +216,9 @@ catalogs, WhatsApp backups or virtual machines, takes a few lines. See
 
 - **v0.2. Personal data vs. system files** (in progress): OS layouts, zones,
   provenance, exact OS versions, the known-file filter (NSRL and CIRCL hashlookup) and
-  the media index are done; left are `Windows.old`, Photos libraries and iCloud Drive
-  as special cases, and the known-file filter for archive members
-  ([design](docs/OS_LAYOUTS.md)).
+  the media index are done, and disk images (also gzip-compressed) are read in place with
+  the known-file filter and OS versions inside archives; left are `Windows.old`, Photos
+  libraries and iCloud Drive as special cases ([design](docs/OS_LAYOUTS.md)).
 - **v0.3. Email, inside the mailboxes:** messages, senders and dates for every mbox,
   and messages duplicated across profiles.
 - **v0.4:** whole duplicated folders (Merkle hash) and near-identical photos.

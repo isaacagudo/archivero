@@ -26,7 +26,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from . import __version__
+from . import __version__, osversion
 from .categories import is_software
 from .db import get_meta, require_root, set_meta
 from .util import Progress, human
@@ -307,6 +307,108 @@ def hash_candidates(con, cfg, rows, force=False):
     return len(todo)
 
 
+# ------------------------------------------------------------------ inside archives
+
+def archive_candidates(con, cfg, images=False, force=False):
+    """{container: (format, {inner_path: (size, sha1_wanted, version_kind)})} of the members to read:
+    known-file candidates (by category and by their zone inside the archive) and OS version files."""
+    from .zones import Layout
+
+    max_bytes = cfg["known_max_gb"] * 1024 ** 3
+    have = set() if force else {h for (h,) in con.execute("SELECT hash FROM known")}
+    have_ver = set() if force else set(con.execute("SELECT container, inner_path FROM member_versions"))
+    fmts = dict(con.execute("SELECT path, format FROM containers WHERE status IN ('listed', 'inspected')"))
+    members = {}
+    for c, inner, name, cat, size, h in con.execute(
+            "SELECT container, inner_path, name, category, size, full_hash FROM members "
+            "WHERE is_dir = 0 AND encrypted = 0 ORDER BY container"):
+        if c in fmts:
+            members.setdefault(c, []).append((inner, name or "", cat, size or 0, h))
+    out = {}
+    for c, mem in members.items():
+        lay = Layout()
+        for inner, *_ in mem:
+            lay.add_file(tuple(p for p in inner.replace("\\", "/").split("/") if p))
+        lay.finish()
+        want = {}
+        for inner, name, cat, size, h in mem:
+            parts = tuple(p for p in inner.replace("\\", "/").split("/") if p)
+            if not parts:
+                continue
+            low = parts[-1].lower()
+            vkind = None
+            if low in osversion.VERSION_FILE_NAMES and (c, inner) not in have_ver:
+                vfile = osversion.match(tuple(p.lower() for p in parts[:-1]), low)
+                if vfile and (vfile[1] == "registry" or not size or size <= osversion.MAX_TEXT) \
+                        and size <= max_bytes:
+                    vkind = vfile
+            sha = size > 0 and size <= max_bytes and not (h and h in have) and \
+                is_candidate(cat, parts[-1], lay.file_zone(parts[:-1], parts[-1])[0], images)
+            if sha or vkind:
+                want[inner] = (size, sha, vkind)
+        if want:
+            out[c] = (fmts[c], want)
+    return out
+
+
+def hash_archive_members(con, cfg, todo):
+    """Stream the chosen members (never extracted): BLAKE2b + SHA-1, and parse OS version files."""
+    from .archives import backend_for, configure
+
+    n_files = sum(len(w) for _, w in todo.values())
+    total = sum(s for _, w in todo.values() for s, _, _ in w.values())
+    print("Inside archives: %d members to read in %d archives (%s)." % (n_files, len(todo), human(total)))
+    if not todo:
+        return 0
+    prog = Progress()
+    n = done = versions = 0
+    for i, (c, (fmt, want)) in enumerate(sorted(todo.items()), 1):
+        b = backend_for(fmt)
+        if b is None:
+            continue
+        configure(cfg, lambda msg, i=i: prog.show("Inside archives %d/%d · %s" % (i, len(todo), msg)))
+        try:
+            for m, f in b.streams(c, set(want)):
+                key = m.inner_path.rstrip("/")
+                if key not in want:
+                    continue
+                size, sha, vfile = want[key]
+                bl, s1 = hashlib.blake2b(digest_size=20), hashlib.sha1()
+                keep = [] if vfile else None
+                while True:
+                    chunk = f.read(CHUNK)
+                    if not chunk:
+                        break
+                    bl.update(chunk)
+                    s1.update(chunk)
+                    if keep is not None:
+                        keep.append(chunk)
+                    done += len(chunk)
+                    prog.show("Inside archives %d/%d · %s · %s/%s" % (
+                        i, len(todo), os.path.basename(c), human(done), human(total)))
+                h = bl.hexdigest()
+                n += 1
+                con.execute("UPDATE members SET full_hash=? WHERE container=? AND inner_path=?", (h, c, key))
+                if sha:
+                    con.execute("INSERT INTO known(hash, sha1, hashed_at) VALUES(?,?,?) "
+                                "ON CONFLICT(hash) DO UPDATE SET sha1=excluded.sha1", (h, s1.hexdigest().upper(),
+                                                                                       time.time()))
+                if vfile:
+                    ver = osversion.read_version_data(b"".join(keep), vfile[1])
+                    if ver:
+                        versions += 1
+                        con.execute("INSERT OR REPLACE INTO member_versions(container, inner_path, os_version) "
+                                    "VALUES(?,?,?)", (c, key, json.dumps(dict(ver, file=vfile[0]))))
+        except Exception as err:
+            con.execute("INSERT INTO errors(path,error,at) VALUES(?,?,?)",
+                        (c, "known: %s" % str(err)[:300], time.time()))
+        con.commit()
+    configure(cfg)
+    prog.done("Inside archives: %d members read (%s), %d OS versions found, in %.0f s." % (
+        n, human(done), versions, prog.elapsed()))
+    return n
+
+
 # ------------------------------------------------------------------ lookups
 
 def _record(con, rows, found, label):
@@ -331,8 +433,9 @@ def lookup(con, sets, batch=5000):
         else:
             rows = con.execute(
                 "SELECT k.hash, k.sha1, k.status, k.checked FROM known k WHERE (k.status IS NULL OR "
-                "k.status != 'known') AND (',' || COALESCE(k.checked, '') || ',') NOT LIKE ? AND EXISTS ("
-                "SELECT 1 FROM files f WHERE f.full_hash = k.hash AND f.category = 'executable')",
+                "k.status != 'known') AND (',' || COALESCE(k.checked, '') || ',') NOT LIKE ? AND (EXISTS ("
+                "SELECT 1 FROM files f WHERE f.full_hash = k.hash AND f.category = 'executable') OR EXISTS ("
+                "SELECT 1 FROM members m WHERE m.full_hash = k.hash AND m.category = 'executable'))",
                 ("%," + s.label + ",%",)).fetchall()
             if rows:
                 print("Sending %d SHA-1 hashes of executables to %s (nothing else leaves this machine)."
@@ -367,8 +470,11 @@ def open_sets(bloom=(), nsrl=(), online=False):
     return sets
 
 
-def run_known(con, cfg, bloom=(), nsrl=(), online=False, images=False, force=False, opener=None):
-    """'archivero known': hash candidates, look them up, refresh the non-personal flags."""
+def run_known(con, cfg, bloom=(), nsrl=(), online=False, images=False, force=False, opener=None,
+              archives=False):
+    """'archivero known': hash candidates, look them up, refresh the non-personal flags.
+    With archives=True, also the candidates and OS version files inside listed archives and disk
+    images, streamed in memory."""
     require_root(con)
     bloom = list(bloom) or ([cfg["known_bloom"]] if cfg.get("known_bloom") else [])
     nsrl = list(nsrl) or ([cfg["known_nsrl"]] if cfg.get("known_nsrl") else [])
@@ -380,6 +486,8 @@ def run_known(con, cfg, bloom=(), nsrl=(), online=False, images=False, force=Fal
     try:
         rows = candidates(con, cfg, images)
         hash_candidates(con, cfg, rows, force)
+        if archives:
+            hash_archive_members(con, cfg, archive_candidates(con, cfg, images, force))
         if not sets:
             print("No hash set given: SHA-1s are stored, nothing was looked up. Download the CIRCL Bloom filter "
                   "(%s, about 1 GB) and run 'archivero known --bloom hashlookup-full.bloom'." % BLOOM_URL)
