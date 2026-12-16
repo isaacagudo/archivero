@@ -9,6 +9,7 @@ what they say in ``files.extra``; the analysis then attaches it to the source.
 Every parser returns a dict with at least ``name`` (``"Ubuntu 10.04.4 LTS"``), or None.
 """
 
+import io
 import plistlib
 import re
 import struct
@@ -300,6 +301,20 @@ def read_version(path, kind, size):
             return None
         with open(path, "rb") as f:
             data = f.read(MAX_TEXT)
+        return PARSERS[kind](data)
+    except (OSError, HiveError, struct.error, ValueError, KeyError, IndexError):
+        return None
+
+
+def read_version_data(data, kind):
+    """Parse the content of a version file read from inside an archive or disk image."""
+    try:
+        if kind == "registry":
+            hive = Hive(io.BytesIO(data))
+            nk = hive.key("Microsoft\\Windows NT\\CurrentVersion")
+            return windows_version(hive.values(nk)) if nk else None
+        if len(data) > MAX_TEXT:
+            return None
         return PARSERS[kind](data)
     except (OSError, HiveError, struct.error, ValueError, KeyError, IndexError):
         return None

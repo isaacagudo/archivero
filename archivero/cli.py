@@ -11,8 +11,10 @@ EPILOG = """Typical workflow:
   archivero scan   /mnt/nas/alice --db nas.db
   archivero dupes  --db nas.db
   archivero archives list --db nas.db         # what is inside zips and disk images
+  archivero archives list --db nas.db --deep  # also big tar.gz and compressed disk images (dd.gz)
   archivero media  --db nas.db                # photo/video index + thumbnails (for memento)
   archivero known  --db nas.db --bloom hashlookup-full.bloom   # recognize OS and software files
+  archivero known  --db nas.db --archives     # … also inside archives and disk images
   archivero report --db nas.db --out report
   archivero plan   --db nas.db --dest /Volumes/New --out plan.csv
   archivero apply  --plan plan.csv            # dry run
@@ -62,6 +64,9 @@ def main(argv=None):
                    help="also ask the CIRCL hashlookup API, for executables only (sends their SHA-1)")
     p.add_argument("--images", action="store_true",
                    help="also look up pictures outside user folders, in the offline sets only")
+    p.add_argument("--archives", action="store_true",
+                   help="also inside listed archives and disk images: candidates and OS version files, "
+                        "streamed in memory")
     p.add_argument("--force", action="store_true", help="hash every candidate again")
     p.add_argument("--workers", type=int, help="parallel reads (default 4)")
 
@@ -73,6 +78,9 @@ def main(argv=None):
     p.add_argument("--suggested", action="store_true", help="inspect: the archives the report suggests")
     p.add_argument("--all", action="store_true", help="inspect: every archive")
     p.add_argument("--force", action="store_true", help="list: re-read archives already listed")
+    p.add_argument("--deep", action="store_true",
+                   help="list: also archives without an index above archive_stream_max_gb (tar.gz, compressed "
+                        "disk images), by decompressing them once in memory")
 
     p = sub.add_parser("dupes", help="phase 2: confirm duplicates by hash")
     common(p)
@@ -119,11 +127,12 @@ def main(argv=None):
             from .known import run_known
             if args.workers:
                 cfg["known_workers"] = args.workers
-            run_known(con, cfg, args.bloom, args.nsrl, args.online, args.images, args.force)
+            run_known(con, cfg, args.bloom, args.nsrl, args.online, args.images, args.force,
+                      archives=args.archives)
         elif args.cmd == "archives":
             from .archives import inspect_containers, list_containers
             if args.action == "list":
-                list_containers(con, cfg, args.paths or None, args.force)
+                list_containers(con, cfg, args.paths or None, args.force, args.deep)
             else:
                 inspect_containers(con, cfg, args.paths or None, args.suggested, args.all)
         elif args.cmd == "dupes":

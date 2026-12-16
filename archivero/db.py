@@ -142,6 +142,15 @@ CREATE TABLE IF NOT EXISTS known (
 );
 CREATE INDEX IF NOT EXISTS idx_known_sha1 ON known(sha1);
 
+-- OS version files found inside archives and disk images (osversion.py), read by
+-- 'archivero known --archives'. Files on disk keep theirs in files.extra.os_version.
+CREATE TABLE IF NOT EXISTS member_versions (
+    container  TEXT NOT NULL,
+    inner_path TEXT NOT NULL,
+    os_version TEXT NOT NULL,     -- JSON, the same record as files.extra.os_version
+    PRIMARY KEY (container, inner_path)
+);
+
 -- Every copy of every indexed asset: files on disk and members of archives or disk images.
 CREATE VIEW IF NOT EXISTS media_instances AS
     SELECT m.hash, 'file' AS origin, f.path, NULL AS container, NULL AS inner_path,

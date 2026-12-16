@@ -41,14 +41,19 @@ and installers put there. Design in [`OS_LAYOUTS.md`](OS_LAYOUTS.md).
       of software candidates checked against the CIRCL hashlookup Bloom filter (offline),
       NSRL RDSv3 and, only with `--online`, the CIRCL API; known files become
       `known_software` proposals and unknown executables in system folders are listed
-- [ ] Exact OS versions for drives inside archives and disk images
+- [x] Exact OS versions for drives inside archives and disk images (`known --archives`)
 - [x] "Where this came from" and "Personal data" views in the report, `sources.csv`,
       and zone/source columns in `files.csv`
 - [ ] `Windows.old`, `*.photoslibrary` packages and iCloud Drive handled as special
       cases
 - [x] Apply layouts to **members of archives and disk images**, so a zipped or imaged
       old drive is described and triaged without being extracted
-- [ ] Apply the known-file filter to archive members too
+- [x] Apply the known-file filter to archive members too (`known --archives`,
+      [ADR 0009](adr/0009-disk-images-in-place.md))
+- [x] Raw disk images (dd, img) and **gzip-compressed** ones read in place: partitions and
+      NTFS/FAT/exFAT/ext/HFS+ through pytsk3, a saved seek index for gzip, members read in
+      disk order, `archives list --deep`; single `.gz`/`.bz2`/`.xz` files as one-member
+      containers ([ADR 0009](adr/0009-disk-images-in-place.md))
 - [x] **Media index** (milestone M0 for memento, ADRs 0005 and 0006): `archivero media` and
       `scan --media` build a `media` table keyed by content hash, with normalized metadata
       (capture date and offset, GPS, camera, lens, size, orientation, duration, codecs),
@@ -72,8 +77,15 @@ and installers put there. Design in [`OS_LAYOUTS.md`](OS_LAYOUTS.md).
 ## v0.3.5: deeper into archives and images
 
 - [ ] Nested archives (a zip inside a zip inside an ISO), up to a configurable depth
-- [ ] Partitioned raw images and forensic formats (E01, raw `dd` with MBR/GPT,
-      NTFS/HFS+/APFS/ext) through dfVFS or pytsk3
+- [x] Partitioned raw images (`dd` with MBR/GPT, NTFS/FAT/ext/HFS+) through pytsk3, also
+      gzip-compressed (v0.2, ADR 0009)
+- [x] VMDK (sparse, stream-optimized, flat, split, snapshots), VHD/VHDX, QCOW2, VDI, E01 and
+      raw images in pieces (`.001`), all read in place (ADR 0009)
+- [x] VMDK disks kept by Windows File History, one container per whole state of the disk (ADR 0012)
+- [x] Time Machine sparse bundles on a NAS (HFS+, hard links counted once) and APFS volumes
+      (current files) (ADR 0009)
+- [ ] Older APFS snapshots (Time Machine on APFS), loose `Backups.backupdb` copies, encrypted
+      volumes, DMG/WIM contents, bz2/xz/zstd-compressed images (no seek index today)
 - [ ] Classify members by content when they are inspected (EXIF dates, video
       duration), not only by name
 - [ ] `archives extract`: extract only selected members, or only what is missing

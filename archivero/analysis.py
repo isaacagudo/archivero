@@ -252,6 +252,10 @@ class Analysis:
         for c, inner, size, cat, h, name in self.con.execute(
                 "SELECT container, inner_path, size, category, full_hash, name FROM members WHERE is_dir=0"):
             members[c].append((inner.replace("\\", "/"), size or 0, cat, h, name or ""))
+        versions = defaultdict(list)  # OS version files read inside archives ('known --archives')
+        for c, inner, rec in self.con.execute("SELECT container, inner_path, os_version FROM member_versions"):
+            versions[c].append((inner.replace("\\", "/"), json.loads(rec)))
+        known = {h for (h,) in self.con.execute("SELECT hash FROM known WHERE status='known'")}
         self.member_zone = {}
 
         for path, fmt, backend, status, n, nd, total, note in rows:
@@ -260,7 +264,7 @@ class Analysis:
                     "files": len(mem), "size": total or 0, "cnt": Counter(), "sz": Counter(),
                     "found": 0, "found_share": 0.0, "confidence": "", "extracted_at": "",
                     "personal": 0, "personal_missing": Counter(), "sw_bytes": 0, "suggestion": "",
-                    "zones": Counter(), "hint": ""}
+                    "zones": Counter(), "hint": "", "known": 0, "known_bytes": 0}
             votes = defaultdict(lambda: [0, 0, set()])  # anchor -> [name+size matches, hash matches, dirs]
             tops = set()
             inspected = status == "inspected"
@@ -268,6 +272,9 @@ class Analysis:
             for inner, size, cat, h, name in mem:
                 lay.add_file(tuple(p for p in inner.split("/") if p))
             lay.finish()
+            for inner, rec in versions.get(path, ()):
+                parts = tuple(p for p in inner.split("/") if p)
+                lay.add_version(parts[:-1], rec)
             zones = Counter()
             for inner, size, cat, h, name in mem:
                 parts = tuple(p for p in inner.split("/") if p)
@@ -284,11 +291,18 @@ class Analysis:
                     src.observe_name(dsegs[-1])
             info["zones"] = zones
             info["hint"] = "; ".join(s.describe() for s in lay.sources.values())
+            known_other = 0
             for inner, size, cat, h, name in mem:
                 info["cnt"][cat] += 1
                 info["sz"][cat] += size
                 if is_software(cat, name):
                     info["sw_bytes"] += size
+                if h and h in known:
+                    info["known"] += 1
+                    info["known_bytes"] += size
+                    if not is_software(cat, name) and \
+                            self.member_zone[(path, inner)] not in ("system", "applications"):
+                        known_other += size  # a known file the rules above did not count as software
                 parts = [p for p in inner.split("/") if p]
                 if parts:
                     tops.add(parts[0] if len(parts) > 1 else "")
@@ -335,7 +349,8 @@ class Analysis:
                 sug = "already_extracted"
             elif missing and (missing >= 0.2 * nf or missing >= 50):
                 sug = "inspect"
-            elif info["size"] and (info["sw_bytes"] + zones["system"] + zones["applications"]) / info["size"] >= 0.6:
+            elif info["size"] and (info["sw_bytes"] + zones["system"] + zones["applications"] + known_other) \
+                    / info["size"] >= 0.6:
                 sug = "software_image"
             elif info["found_share"] >= 0.3:
                 sug = "partially_extracted"

@@ -18,7 +18,10 @@ photos = ["pillow"]
 heif = ["pillow", "pillow-heif"]
 music = ["mutagen"]
 archives = ["libarchive-c"]
-all = ["pillow", "pillow-heif", "mutagen", "libarchive-c"]
+images = ["pytsk3", "indexed_gzip>=1.8", "libvmdk-python", "libvhdi-python", "libqcow-python", "libewf-python",
+          "libfsapfs-python"]
+all = ["pillow", "pillow-heif", "mutagen", "libarchive-c", "pytsk3", "indexed_gzip>=1.8", "libvmdk-python",
+       "libvhdi-python", "libqcow-python", "libewf-python", "libfsapfs-python"]
 dev = ["pytest"]
 
 [project.urls]

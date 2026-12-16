@@ -578,7 +578,7 @@ class _Run:
 
     def members(self):
         """Pictures inside archives and disk images, streamed in memory (no extraction)."""
-        from .archives import backend_for
+        from .archives import backend_for, configure
 
         cond, args = self.pending_sql("members", False)
         rows = self.con.execute(
@@ -602,8 +602,10 @@ class _Run:
             b = backend_for(fmts[c])
             if b is None:
                 continue
+            configure(self.cfg, lambda msg, i=i: prog.show("Media in archives: %d/%d archives · %s" % (
+                i, len(wanted), msg)))
             try:
-                for m, f in b.streams(c):
+                for m, f in b.streams(c, set(items)):
                     key = m.inner_path.rstrip("/")
                     if key not in items:
                         continue
@@ -635,6 +637,7 @@ class _Run:
                 self.con.execute("INSERT INTO errors(path,error,at) VALUES(?,?,?)",
                                  (c, "media: %s" % str(err)[:300], time.time()))
             self.con.commit()
+        configure(self.cfg)
         prog.done("Media inside archives: %d members read in %.0f s." % (n, prog.elapsed()))
 
 

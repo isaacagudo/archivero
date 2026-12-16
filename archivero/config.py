@@ -27,6 +27,9 @@ DEFAULTS = {
     "archive_stream_max_gb": 1.0,   # list index-less archives (tar.gz…) only below this size
     "archive_member_max_gb": 4.0,   # 'inspect' skips members larger than this
     "archive_match_share": 0.9,     # share of members found on disk to call it "already extracted"
+    "archive_single_min_mb": 1.0,   # single compressed files (x.gz, x.xz) smaller than this are not containers
+    "image_gz_spacing_mb": 32,      # seek index of gzip-compressed disk images: one checkpoint every N MiB
+    "image_index_dir": "",          # where seek indexes are kept ("" = ~/.cache/archivero/gzindex, "-" = nowhere)
     # Media index (archivero media)
     "media_workers": 4,             # parallel reads
     "media_thumb_px": 320,          # longest side of the WebP thumbnails

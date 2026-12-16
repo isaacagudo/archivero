@@ -39,7 +39,9 @@
 | `detectors/` | Rules that recognize folders (see below) |
 | `scanner.py` | Iterative walk with `os.scandir`; applies detectors and stores files |
 | `dupes.py` | Size → quick hash (first and last 64 KB) → full BLAKE2b, in parallel |
-| `archives.py` | List and hash archive / disk image members without extracting (zip, tar, libarchive and 7-Zip backends) |
+| `archives.py` | List and hash archive / disk image members without extracting (zip, tar, single compressed files, libarchive, disk image and 7-Zip backends) |
+| `diskimage.py` | Disk images opened in place: sources for raw, split, gzip (seek index), VDI, and VMDK/VHD/QCOW2/E01 (libyal); partitions and file systems through The Sleuth Kit |
+| `filehistory.py` | VMDK disks renamed by Windows File History: which version of each piece belongs to each state of the disk |
 | `layouts.py` | OS layout knowledge as data: scored markers, zone rules, provenance clues |
 | `zones.py` | Rebuilds the folder tree, detects drives and profiles (partial copies too), assigns zones, describes sources |
 | `analysis.py` | Per-folder aggregates, units, zones and sources, duplicates, cleanup proposals, folder labels |
@@ -73,6 +75,8 @@
   The **`media_instances`** view lists every copy of each one: files on disk and archive members.
 - **`known`**: one row per hashed content (keyed by the same BLAKE2b), with its SHA-1 and what the
   known-file sets said about it. See [Known-file filter](#known-file-filter-knownpy).
+- **`member_versions`**: OS version files found inside containers (`known --archives`), the same JSON
+  record that files on disk keep in `files.extra.os_version`.
 - **`errors`**: paths that could not be read.
 - **`meta`**: inventory root, the configuration used, and the schema version.
 
@@ -107,7 +111,7 @@ Current detectors:
 | Detector | Recognizes | Mode |
 |---|---|---|
 | `prune` | `node_modules`, `.git`, `__pycache__`, `.venv`, trash folders, system folders | pruned |
-| `software` | `.app`, `.framework`, `.pkg` bundles… | pruned |
+| `software` | `.app`, `.framework`, `.pkg` bundles…; `.sparsebundle` disk images (kind `sparsebundle`, read later as containers) | pruned |
 | `code` | Project roots (`package.json`, `.git`, `pom.xml`, `*.xcodeproj`…) | unit |
 | `mail` | Thunderbird profile (`prefs.js` plus `Mail/`, `ImapMail/`, `abook.*`…), Firefox profile, Apple Mail `.mbox` folders, `.sbd` folders | unit / tag |
 | `music` | Folder with 3 or more tracks that make up at least 60% of its files | tag |
@@ -134,9 +138,11 @@ localized names such as `Enviados`).
 Two levels, so the cost is only paid where it pays off:
 
 1. **`archives list`** reads only the index: the zip central directory (which
-   includes CRC32), the 7z header, the ISO directory, or the `7z l -slt` listing of a
-   disk image. Compressed tarballs have no index, so they are listed only below
-   `archive_stream_max_gb`; above it they are marked `deferred`.
+   includes CRC32), the 7z header, the ISO directory, the file systems of a raw disk
+   image, or the `7z l -slt` listing of other images. Compressed tarballs and compressed
+   disk images have no index, so they are listed only below `archive_stream_max_gb`;
+   above it they are marked `deferred`, and `archives list --deep` lists them anyway by
+   decompressing each once in memory.
 2. **`archives inspect`** streams every member through BLAKE2b in memory: nothing is
    written to disk, and members above `archive_member_max_gb` are skipped. It then
    hashes the files on disk that share a size with a hashed member, so matches are
@@ -157,7 +163,53 @@ wins, so a renamed folder is still found. The suggestions are:
 | `deferred` / `unsupported` / `error` | Could not be listed: too big without an index, missing backend, or corrupt |
 
 Archives with personal content are never treated as software, so an old `.dmg` or
-`.zip` holding photos is not proposed as an "old installer".
+`.zip` holding photos is not proposed as an "old installer". Files that `known --archives`
+found in the hash sets count as software for `software_image`, and OS version files read
+inside a container complete its description ("Windows 7 Professional Service Pack 1").
+
+Every backend yields members through `streams(path, wanted=None)`; `wanted` limits it to some
+inner paths (the media index and `known --archives` read only what they need).
+`open_member(path, format, inner_path)` reads one member, with random access for zip files
+and disk images.
+
+### Disk images (`diskimage.py`, [ADR 0009](adr/0009-disk-images-in-place.md))
+
+- **Sources.** Each image kind becomes the bytes of a disk (`read_at`, `size`), read-only:
+  raw files (`dd`, `raw`, `img`, `dsk`); raw images cut in pieces (`x.dd.001`…, only the first
+  piece is a container); gzip streams through a seek index (below); VirtualBox VDI through its
+  block map; macOS sparse bundles (Time Machine on a NAS) through `Info.plist` and their band
+  files (the scan measures a `.sparsebundle` folder in bulk, detection `sparsebundle`); VMDK (sparse, stream-optimized, flat, split, snapshots through their parent),
+  VHD/VHDX, QCOW2 and EWF `.E01` through the libyal bindings. VMDK extents next to their
+  descriptor are not containers. VMDK disks kept by Windows File History, with a date in the name of every
+  piece, are put together by modification time, one container per whole state of the disk
+  (`filehistory.py`, [ADR 0012](adr/0012-file-history-disks.md)). Images that 7-Zip listed before a reader was installed are
+  listed again.
+- **File systems.** The source is handed to The Sleuth Kit (`pytsk3`) through a small image
+  class with a 64 MiB read cache. It reads the
+  partition table (MBR, GPT, Apple, BSD) and each file system it knows (NTFS, FAT, exFAT,
+  ext2/3/4, HFS+, ISO 9660, UFS). Members are the allocated files and folders; deleted
+  entries, virtual files and NTFS metadata (`$MFT`…) are left out. With more than one file
+  system, member paths start with `p<n>-<type>/`. Without pytsk3, or when it cannot read
+  the image, 7-Zip is used as before (it is also the only reader for DMG and WIM). APFS
+  volumes are read with libfsapfs (current files only; encrypted volumes are skipped with a note).
+- **Hard links** count once: a file or folder already listed is not listed again under another
+  path. On a Time Machine HFS+ volume (`Backups.backupdb/<Mac>/<date>/…`, every backup linking to
+  the unchanged files and folders of the previous one) that gives each version of each file
+  once, and the container note sums up the backups. HFS+ private folders (the link targets) and
+  metadata files are left out.
+- **Single compressed files** (`x.gz`, `x.bz2`, `x.xz`) are containers with one member, the
+  file inside, from `archive_single_min_mb` (1 MB) up or when the inner name is itself a
+  container. If the first 64 KiB of a gzip stream look like a disk (boot sector or MBR
+  signature, GPT, Apple partition map, ext, HFS+, ISO 9660), it is read as a disk image.
+- **Seek index for gzip** (`indexed_gzip`): a gzip stream can only be decompressed from the
+  start, so random access keeps a checkpoint (the decompressor's 32 KiB window) every
+  `image_gz_spacing_mb` (32) MiB of image. The first opening decompresses the whole
+  stream once to build it (with progress) and to learn the image size; it is saved to
+  `image_index_dir` (default `~/.cache/archivero/gzindex/<key>.gzidx`, keyed by path, size
+  and mtime; `-` keeps nothing). An interrupted build is saved and resumed. Later openings
+  only decompress what follows the last checkpoint.
+- **Disk order**: `streams()` sorts the files by the offset of their first data block, so
+  hashing every member of an image reads it nearly sequentially, through gzip too.
 
 ## Media index (`media_index.py`)
 
@@ -243,6 +295,10 @@ program folder copied out of its drive, or a loose installer, is recognized too.
    - `--online`: the CIRCL bulk API, only for the SHA-1s of executables that no offline set knows and that were
      never sent before.
 4. The sets used are kept in `meta.known_sets`; the media index's non-personal flags are recomputed.
+5. **Inside archives** (`--archives`): the same candidate rules, with the zone a member has inside its container,
+   plus the OS version files of [ADR 0008](adr/0008-exact-os-versions.md). Only those members are streamed (never
+   extracted), BLAKE2b and SHA-1 in one read; versions go to `member_versions`. The online API also only sees
+   executables found inside archives.
 
 `known_bloom` and `known_nsrl` in the configuration name default sets. The report gains a "Known files" section
 (counts, sets, and unknown executables in system or program folders) and `files.csv` a `known` column.
