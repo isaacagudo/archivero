@@ -68,6 +68,11 @@ def nas(tmp_path):
     w(r / "mh" / "inbox" / "1", msg(15))              # MH: numbered files, each a message
     w(r / "mh" / "inbox" / "2", msg(16))
     w(r / "Data" / "1", b"\x00\x01binary" * 20)       # a numbered file that is not mail
+    app = r / "App" / ".sync" / "store"                 # an application's folders named like a Maildir
+    w(app / "cur" / "1046685605.M6P1.host", b"\x00signature" * 30)
+    w(app / "new" / "1046685606.M6P2.host", b"\x00signature" * 30)
+    w(app / "tmp" / "x", b"")
+    w(r / "App" / "cur" / "1046685607.bin", msg(1))      # not a Maildir file name
     w(r / "Outlook" / "archive.pst", PST)
     w(r / "Outlook" / "broken.pst", b"\x00" * 600)
     w(r / "OE" / "Inbox.dbx", DBX)
@@ -82,6 +87,10 @@ def nas(tmp_path):
         z.writestr("x2.default/Mail/Local Folders/Inbox.msf", "// index\n")
         z.writestr("x2.default/Mail/Local Folders/Drafts", mbox(21))
         z.writestr("home/Maildir/cur/1046685604.M5P1.host:2,S", msg(22))
+        z.writestr("home/Maildir/new/", "")
+        z.writestr("home/Maildir/tmp/", "")
+        z.writestr("home/.cache/sync/cur/1046685606.M7P1.host", "x" * 200)   # an application's folder, by name
+        z.writestr("home/.cache/sync/new/1046685607.M8P1.host", "x" * 200)
     src = r.parent / "src"
     w(src / "old" / "saved-mail", mbox(23, 24))
     w(src / "old" / "notes", b"nothing to see\n" * 20)
@@ -141,13 +150,17 @@ def test_mailboxes_on_disk(tmp_path, nas, cfg):
 def test_inside_archives_by_name_then_by_content(tmp_path, nas, cfg):
     con = inventory(tmp_path, nas, cfg)
     inside = {(os.path.basename(c), p): v[:2] for (c, p), v in found(con).items() if c}
+    # By name only, an application's folder named like a Maildir is taken too
     assert inside == {("tb.zip", "x2.default/Mail/Local Folders/Inbox"): ("mbox", "msf"),
                       ("tb.zip", "x2.default/Mail/Local Folders/Drafts"): ("mbox", "profile"),
-                      ("tb.zip", "home/Maildir"): ("maildir", "name")}
+                      ("tb.zip", "home/Maildir"): ("maildir", "name"),
+                      ("tb.zip", "home/.cache/sync"): ("maildir", "name")}
     find_mail(con, cfg, archives=True)
     inside = {(os.path.basename(c), p): v[:2] for (c, p), v in found(con).items() if c}
     assert inside[("home.tar", "old/saved-mail")] == ("mbox", "content")
     assert ("home.tar", "old/notes") not in inside
+    assert ("tb.zip", "home/.cache/sync") not in inside          # its first bytes are not a message
+    assert ("tb.zip", "home/Maildir") in inside
     # A second run reads nothing again
     n = con.execute("SELECT count(*) FROM mail_sniff").fetchone()[0]
     find_mail(con, cfg, archives=True)
@@ -181,7 +194,7 @@ def test_list_and_rerun_keeps_found_at(tmp_path, nas, cfg):
     lines = []
     list_mail(con, lines.append)
     assert lines[0].startswith("Mailboxes: ")
-    assert len(lines) == 1 + 13 + 3
+    assert len(lines) == 1 + 13 + 4      # by name only: the application folder in the zip is listed too
 
 
 def blake(data):
@@ -215,6 +228,18 @@ def test_stage_inside_archives_into_an_inbox(tmp_path, nas, cfg):
     assert zipfile.ZipFile(str(nas / "Backups" / "tb.zip")).read("home/Maildir/cur/1046685604.M5P1.host:2,S") \
         == msg(22)
     assert stage_mail(con, cfg, str(inbox)) == 0
+    # Found by name only, an application's folder is copied, found not to be mail, and left out from then on
+    con2 = open_db(str(tmp_path / "inv2.db"))
+    scan(con2, str(nas), cfg)
+    list_containers(con2, cfg)
+    find_mail(con2, cfg)
+    assert any(p == "home/.cache/sync" for (p,) in con2.execute("SELECT path FROM mail_sources"))
+    lines = []
+    assert stage_mail(con2, cfg, str(tmp_path / "inbox3"), out=lines.append) == 3   # of 4 found by name
+    assert any("not mail after all" in x for x in lines)
+    assert not [n for d, _, fs in os.walk(str(tmp_path / "inbox3")) for n in fs if "1046685606" in n]
+    find_mail(con2, cfg)
+    assert not any(p == "home/.cache/sync" for (p,) in con2.execute("SELECT path FROM mail_sources"))
     # A budget: one mailbox at a time
     inbox2 = tmp_path / "inbox2"
     assert stage_mail(con, cfg, str(inbox2), max_gb=1e-9) == 1

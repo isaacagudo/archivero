@@ -38,7 +38,9 @@ DBX_NOT_MAILBOXES = {"folders.dbx", "offline.dbx", "pop3uidl.dbx", "cleanup.dbx"
 HEADER = re.compile(rb"^[!-9;-~]+:[ \t]?")
 KEY_HEADERS = {b"from", b"to", b"date", b"subject", b"message-id", b"received", b"return-path",
                b"delivered-to", b"x-mozilla-status", b"mime-version", b"reply-to", b"cc", b"in-reply-to"}
-MAILDIR_NAME = re.compile(r"^\d{9,}\.[^/]+$")
+# Maildir file names: <seconds>.<unique part>.<host>[:2,<flags>] (also ';2,' or '!2,' where ':' is not allowed).
+MAILDIR_NAME = re.compile(r"^\d{9,10}\.[A-Za-z0-9_=#-]+\.[^/:;!]+([:;!]2,[A-Za-z]*)?$")
+MAILDIR_SAMPLE = 3      # files of each Maildir whose first bytes are read: they must be messages
 MAIL_PARENTS = {"mail", "imapmail", "local folders", "mailboxes", "eudora", "mailbox"}
 
 
@@ -139,7 +141,7 @@ def _confirm(fmt, how, seen):
 
 
 def _needs_sniff(fmt):
-    return fmt in ("sniff", "mbox", "mh", "pst", "dbx", "msg")
+    return fmt in ("sniff", "mbox", "mh", "pst", "dbx", "msg", "maildir")
 
 
 def _group(fmt, path, dirname, sep):
@@ -183,13 +185,15 @@ class _Acc:
         return "%d:%d:%.0f" % (self.n, self.bytes, self.newest or 0)
 
 
-def _assemble(rows, sep, sniffed, profiles):
+def _assemble(rows, sep, sniffed, profiles, has_dir=None):
     """{location: _Acc} from (path, dir, name, ext, size, mtime, full_hash) rows. sniffed maps a path to
-    what its first bytes said (missing: not read)."""
+    what its first bytes said (missing: not read). has_dir(path) says whether a folder exists: a Maildir must
+    have at least two of cur/, new/ and tmp/, unless the first bytes of its files show they are messages."""
     by_dir = {}
     for r in rows:
         by_dir.setdefault(r[1], set()).add(r[2].lower())
     out = {}
+    veto, seen_mail = set(), set()
     for path, d, name, ext, size, mtime, h in rows:
         if not size:
             continue
@@ -197,7 +201,14 @@ def _assemble(rows, sep, sniffed, profiles):
         fmt, how = _guess(name, ext or _ext(name), d, by_dir.get(d, ()), in_profile, sep)
         if not fmt:
             continue
-        got = _confirm(fmt, how, sniffed.get(path, False))
+        seen = sniffed.get(path, False)
+        if fmt == "maildir":
+            root = _group(fmt, path, d, sep)
+            if seen not in (False, "eml"):
+                veto.add(root)      # a sample is not a message: not a Maildir (an application's own files)
+            elif seen == "eml":
+                seen_mail.add(root)
+        got = _confirm(fmt, how, seen)
         if not got:
             continue
         fmt, how, note = got
@@ -209,6 +220,12 @@ def _assemble(rows, sep, sniffed, profiles):
         elif acc.fmt != fmt:
             continue   # two formats in one folder: the first one found wins, the other files are not mail
         acc.add(size, mtime, h, note)
+    for loc in list(out):
+        if out[loc].fmt != "maildir":
+            continue
+        parts = sum(1 for sub in ("cur", "new", "tmp") if has_dir and has_dir(loc + sep + sub if loc else sub))
+        if loc in veto or (parts < 2 and loc not in seen_mail):
+            del out[loc]
     return out
 
 
@@ -261,10 +278,16 @@ def _to_sniff(rows, sep, profiles):
     by_dir = {}
     for r in rows:
         by_dir.setdefault(r[1], set()).add(r[2].lower())
+    sampled = {}
     for path, d, name, ext, size, mtime, h in rows:
         if (size or 0) < MIN_BYTES:
             continue
         fmt, _ = _guess(name, ext or _ext(name), d, by_dir.get(d, ()), _in_profile(d, sep, profiles), sep)
+        if fmt == "maildir":
+            root = _group(fmt, path, d, sep)
+            sampled[root] = sampled.get(root, 0) + 1
+            if sampled[root] > MAILDIR_SAMPLE:
+                continue
         if fmt and _needs_sniff(fmt):
             yield path, size, mtime
 
@@ -297,7 +320,7 @@ def find_mail(con, cfg=None, archives=False, sniff_files=True, force=False):
             n_read += 1
             prog.show("Mail: first bytes of %d/%d candidate files" % (i, len(todo)))
         con.commit()
-    for loc, acc in _assemble(rows, os.sep, sniffed, profiles).items():
+    for loc, acc in _assemble(rows, os.sep, sniffed, profiles, os.path.isdir).items():
         found[("", loc)] = acc
 
     # Inside archives and disk images
@@ -311,20 +334,33 @@ def find_mail(con, cfg=None, archives=False, sniff_files=True, force=False):
             inner = inner.replace("\\", "/").strip("/")
             by_cont.setdefault(c, []).append((inner, posixpath.dirname(inner), name or posixpath.basename(inner),
                                               ext or "", size, mtime, h))
+    folders = {}
+    for c, inner in con.execute("SELECT container, inner_path FROM members WHERE is_dir = 1"):
+        folders.setdefault(c, set()).add(inner.replace("\\", "/").strip("/"))
+
+    def dirs_of(c):
+        out = folders.setdefault(c, set())
+        for r in by_cont.get(c, ()):
+            d = r[1]
+            while d and d not in out:
+                out.add(d)
+                d = posixpath.dirname(d)
+        return out
+
     for c, mrows in sorted(by_cont.items()):
         mprof = _member_profiles(mrows)
         msniffed = {}
+        want = {}
+        for inner, size, mtime in _to_sniff(mrows, "/", mprof):
+            cc = cache.get((c, inner))
+            if cc and cc[0] == size:
+                msniffed[inner] = cc[2] or None    # read before, by --archives or by 'mail stage'
+            else:
+                want[inner] = (size, mtime)
         if archives:
-            want = {}
-            for inner, size, mtime in _to_sniff(mrows, "/", mprof):
-                cc = cache.get((c, inner))
-                if cc and cc[0] == size:
-                    msniffed[inner] = cc[2] or None
-                else:
-                    want[inner] = (size, mtime)
             if want:
                 msniffed.update(_sniff_members(con, cfg, c, fmts[c], want, prog))
-        accs = _assemble(mrows, "/", msniffed, mprof)
+        accs = _assemble(mrows, "/", msniffed, mprof, dirs_of(c).__contains__)
         if accs:
             n_cont += 1
         for loc, acc in accs.items():
@@ -412,16 +448,34 @@ def source_files(con, container, path, fmt):
              "encrypted=0 AND (inner_path=? OR inner_path LIKE ? ESCAPE '\\') ORDER BY inner_path")
         rows = con.execute(q, (container, path, _like(path) + "/%")).fetchall()
         rows = [(r[0].replace("\\", "/").strip("/"),) + tuple(r[1:]) for r in rows]
-        sep = "/"
-    else:
-        q = ("SELECT path, size, mtime, full_hash FROM files WHERE path=? OR path LIKE ? ESCAPE '\\' "
-             "ORDER BY path")
-        rows = con.execute(q, (path, _like(path.rstrip(os.sep)) + os.sep + "%")).fetchall()
-        sep = os.sep
+        return pick_files(rows, path, fmt, "/")
+    q = ("SELECT path, size, mtime, full_hash FROM files WHERE path=? OR path LIKE ? ESCAPE '\\' "
+         "ORDER BY path")
+    rows = con.execute(q, (path, _like(path.rstrip(os.sep)) + os.sep + "%")).fetchall()
+    return pick_files(rows, path, fmt, os.sep)
+
+
+def _under(srt, path, sep):
+    """The rows of a _Sorted at path or below it, found by bisection."""
+    import bisect
+    pre = path.rstrip(sep) + sep
+    out = []
+    for r in srt.rows[bisect.bisect_left(srt.keys, path):]:
+        if not r[0].startswith(path):
+            break           # sorted: nothing further down starts with path
+        if r[0] == path or r[0].startswith(pre):
+            out.append(r)
+    return out
+
+
+def pick_files(rows, path, fmt, sep):
+    """Of (path, size, mtime, hash) rows at or below path, those that make up a mailbox of this format."""
     if fmt not in FOLDER_FORMATS:
         return [r for r in rows if r[0] == path]
     out = []
     for r in rows:
+        if r[0] == path:
+            continue
         rel = r[0][len(path):].lstrip(sep) if path else r[0]
         parts = rel.split(sep)
         name = parts[-1]
@@ -442,6 +496,14 @@ def source_files(con, container, path, fmt):
     return out
 
 
+class _Sorted:
+    """Rows sorted by their first column, with the keys kept for bisection."""
+
+    def __init__(self, rows):
+        self.rows = sorted(rows)
+        self.keys = [r[0] for r in self.rows]
+
+
 def _like(s):
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -456,6 +518,17 @@ def _slot(container):
 def _safe_rel(inner):
     parts = [p for p in inner.split("/") if p not in ("", ".", "..")]
     return os.path.join(*parts) if parts else "_"
+
+
+def _not_mail(fmt, keys, heads):
+    """The sampled files of a mailbox whose first bytes do not fit its format (empty when it looks right)."""
+    want = "mbox" if fmt == "mbox" else "eml" if fmt in ("maildir", "mh", "eml", "emlx") else None
+    if want is None:
+        return set()
+    sample = keys[:MAILDIR_SAMPLE]
+    if fmt == "emlx":   # a byte count line first, then the message
+        return {k for k in sample if sniff(heads[k].split(b"\n", 1)[-1]) != "eml"}
+    return {k for k in sample if sniff(heads[k]) != want}
 
 
 def stage_mail(con, cfg, dest, max_gb=None, paths=None, out=print):
@@ -507,11 +580,14 @@ def stage_mail(con, cfg, dest, max_gb=None, paths=None, out=print):
             out("  no reader for %s (format %s): left out" % (c, fmts.get(c)))
             continue
         want, owner = {}, {}
+        members = _Sorted((r[0].replace("\\", "/").strip("/"),) + tuple(r[1:]) for r in con.execute(
+            "SELECT inner_path, size, mtime, full_hash FROM members WHERE container=? AND is_dir=0 AND encrypted=0",
+            (c,)))      # once per container, not once per mailbox
         for p, fmt in boxes:
-            for inner, size, mtime, h in source_files(con, c, p, fmt):
+            for inner, size, mtime, h in pick_files(_under(members, p, "/"), p, fmt, "/"):
                 want[inner] = (size, mtime, h)
                 owner[inner] = (p, fmt)
-        got = {}
+        got, heads = {}, {}
         configure(cfg, lambda msg: prog.show("Inbox · %s · %s" % (os.path.basename(c), msg)))
         try:
             for m, f in b.streams(c, set(want)):
@@ -522,17 +598,17 @@ def stage_mail(con, cfg, dest, max_gb=None, paths=None, out=print):
                 target = os.path.join(dest, rel)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 tmp = target + ".part"
-                bl, n = _blake(), 0
+                bl, n, head = _blake(), 0, None
                 with open(tmp, "wb") as o:
                     while True:
                         chunk = f.read(1024 * 1024)
                         if not chunk:
                             break
+                        if head is None:
+                            head = chunk[:SNIFF_BYTES]
                         bl.update(chunk)
                         o.write(chunk)
                         n += len(chunk)
-                    o.flush()
-                    os.fsync(o.fileno())
                 size, mtime, h = want[key]
                 if (size is not None and n != size) or (h and bl.hexdigest() != h):
                     os.remove(tmp)
@@ -541,6 +617,7 @@ def stage_mail(con, cfg, dest, max_gb=None, paths=None, out=print):
                 if mtime:
                     os.utime(target, (mtime, mtime))
                 got[key] = (rel, n, bl.hexdigest(), mtime)
+                heads[key] = head or b""
                 prog.show("Inbox · %s · %s" % (os.path.basename(c), key[-80:]))
         except Exception as err:
             out("  cannot read %s: %s" % (c, err))
@@ -549,10 +626,26 @@ def stage_mail(con, cfg, dest, max_gb=None, paths=None, out=print):
             con.commit()
         finally:
             configure(cfg)
+        if hasattr(os, "sync"):
+            os.sync()       # the copies on disk before the manifest names them (one sync, not one per file)
         with open(manifest, "a", encoding="utf-8") as mf:
             for p, fmt in boxes:
                 inners = [k for k, v in owner.items() if v[0] == p]
                 if not inners or any(k not in got for k in inners):
+                    continue
+                bad = _not_mail(fmt, sorted(inners), heads)
+                if bad:
+                    # Found by name only, and its bytes are not mail (an application's folder named like one):
+                    # remembered, so the next 'archivero mail' leaves it out, and its copies are removed.
+                    for k in bad:
+                        _remember(con, c, k, want[k][0], want[k][1], sniff(heads[k]))
+                    for k in inners:
+                        try:
+                            os.remove(os.path.join(dest, got[k][0]))
+                        except OSError:
+                            pass
+                    con.commit()
+                    out("  %s!/%s: not mail after all (%s), left out" % (c, p, fmt))
                     continue
                 files = [{"inner": k, "staged": got[k][0], "size": got[k][1], "blake2b": got[k][2],
                           "mtime": got[k][3]} for k in sorted(inners)]

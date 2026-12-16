@@ -32,8 +32,12 @@ version 2, so a change to `files` or `members` would break it.
   signature for `.msg`. So an mbox without an extension outside any profile is found, and a file named like a
   mailbox that is not one is left out. What the bytes said is cached in `mail_sniff`, so a new run reads only new or
   changed files. Outlook Express `Folders.dbx`, `Offline.dbx` and `Pop3uidl.dbx` hold no messages and are skipped.
+- **Maildir** needs more than a folder name: file names of the Maildir form (`<seconds>.<unique>.<host>`, with
+  optional flags), a folder with at least two of `cur/`, `new/` and `tmp/`, and, when they are read, messages in
+  the first bytes of up to three of its files. Applications keep folders named `cur` and `new` too.
 - **Inside archives and disk images** mailboxes are found by name; with `--archives` the candidates' first bytes
-  are streamed too (never extracted).
+  are streamed too (never extracted). `mail stage` checks the first bytes of what it copies anyway, and drops (and
+  remembers) a mailbox that is not mail.
 - **The inbox.** `archivero mail stage DIR` copies the mailboxes found inside containers into an inbox folder,
   one subfolder per container (`<name>-<hash of its path>/` plus the inner path), with each file's modification
   time, and appends one JSON line per mailbox to `DIR/archivero-inbox.jsonl`: container, inner path, format, and

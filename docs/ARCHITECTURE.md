@@ -331,7 +331,7 @@ bitacora receipt ─▶ receipt.json ─▶ mail release ─▶ mail_kept ─▶
   | Format | Found by |
   | --- | --- |
   | `mbox` | `.mbox`, `.mbx`, `X.mbox/mbox`; a file without an extension next to its `.msf`, or named like a mailbox (`Inbox`, `Enviados`…) inside a Thunderbird profile; any file without an extension that starts with `From ` and a header |
-  | `maildir` | files named `<digits>.<…>` in `cur/` and `new/` (one mailbox per folder holding them; maildir++ subfolders apart) |
+  | `maildir` | files named `<seconds>.<unique>.<host>[:2,<flags>]` in `cur/` and `new/`, in a folder with at least two of `cur/`, `new/`, `tmp/` (one mailbox per folder; maildir++ subfolders apart); the first bytes of up to three of its files must be messages |
   | `emlx` | `.emlx`, `.partial.emlx`, grouped by their `.mbox` folder |
   | `eml` | `.eml` files, by folder; a file without an extension that is one message (RFC 822 header) |
   | `mh` | numbered files that are messages, by folder |
@@ -343,7 +343,9 @@ bitacora receipt ─▶ receipt.json ─▶ mail release ─▶ mail_kept ─▶
 - **Inbox** (`archivero mail stage DIR [--max-gb N]`): the mailboxes inside containers are copied (streamed,
   checked, renamed into place) to `DIR/<container name>-<hash>/<inner path>`, and `DIR/archivero-inbox.jsonl`
   gets one line per mailbox: `container`, `path`, `format`, `inbox` and `files` (`inner`, `staged`, `size`,
-  `blake2b`, `mtime`).
+  `blake2b`, `mtime`). The files of a container are looked up once per container, and synced once before the
+  manifest names them. A mailbox found by name only whose first files turn out not to be mail (an application's
+  folders named `cur/` and `new/`) is not added, its copies are removed, and the next `archivero mail` leaves it out.
 - **Receipt** (written by the mail archiver): `{"bitacora_receipt": 1, "archive": …, "mailboxes": [{"container",
   "path", "format", "messages", "files": [{"path", "size", "blake2b"}]}]}`, paths as in `mail_sources` (inside
   containers, inner paths). `archivero mail release RECEIPT [--inbox DIR]` records it in `mail_kept` after checking
