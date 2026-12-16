@@ -4,6 +4,7 @@ proposals. Used by 'report' and 'plan'."""
 import json
 import os
 import re
+import sqlite3
 import time
 from collections import defaultdict, Counter
 
@@ -572,9 +573,51 @@ class Analysis:
                 continue
             cleanup_files.add(fid)
 
+        # 4) Mailbox files a mail archiver holds in full (archivero mail release, ADR 0011), not proposed above.
+        self.mail = self._mail()
+        proposed = {p["path"] for p in props}
+        for path, size, mtime, why in self.mail["held_files"]:
+            if path not in proposed and not self._under(os.path.dirname(path), cleanup_dirs):
+                props.append(self._prop("mail_held", path, False, 1, size, mtime, why))
+
         self.cleanup = props
         self.cleanup_dirs = cleanup_dirs
         self.cleanup_files = cleanup_files
+
+    def _mail(self):
+        """Mailboxes found by 'archivero mail', those a mail archiver holds, and the files it holds on disk."""
+        con = self.con
+        out = {"by_format": {}, "held": 0, "held_bytes": 0, "pruned": 0, "pruned_bytes": 0, "held_files": []}
+        try:
+            rows = con.execute("SELECT s.container, s.format, s.bytes, k.path IS NOT NULL FROM mail_sources s "
+                               "LEFT JOIN mail_kept k ON k.container = s.container AND k.path = s.path").fetchall()
+            kept = con.execute("SELECT path, archive, messages, files FROM mail_kept WHERE container = ''").fetchall()
+            out["pruned"], out["pruned_bytes"] = con.execute(
+                "SELECT count(*), COALESCE(SUM(size), 0) FROM mail_pruned").fetchone()
+        except sqlite3.OperationalError:
+            return out
+        for c, fmt, b, held in rows:
+            t = out["by_format"].setdefault(fmt, {"n": 0, "bytes": 0, "inside": 0, "held": 0})
+            t["n"] += 1
+            t["bytes"] += b or 0
+            t["inside"] += 1 if c else 0
+            t["held"] += 1 if held else 0
+            if held:
+                out["held"] += 1
+                out["held_bytes"] += b or 0
+        by_path = {f[1]: f for f in self.files}
+        for path, archive, messages, files in kept:
+            try:
+                files = json.loads(files or "[]")
+            except ValueError:
+                continue
+            for fe in files:
+                f = by_path.get(fe.get("path"))
+                if f and os.path.exists(f[1]):
+                    out["held_files"].append((f[1], f[6], f[7], "held in full by %s%s" % (
+                        archive or "the mail archive", " (%d messages)" % messages if messages is not None and
+                        len(files) == 1 else "")))
+        return out
 
     def _prop(self, ptype, path, is_dir, n, size, mtime, why, ref=""):
         return {"type": ptype, "path": path, "is_dir": is_dir, "files": n or 0, "bytes": size or 0,

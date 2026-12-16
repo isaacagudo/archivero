@@ -25,6 +25,11 @@ details{margin:6px 0}summary{cursor:pointer}input{padding:6px;width:320px;margin
 .warn{background:#fff6e5;border-left:4px solid #e8a33d;padding:8px 12px}
 """
 
+MAIL_FORMATS = {"mbox": "mbox (Thunderbird, Netscape, Eudora, exports)", "maildir": "Maildir",
+                "emlx": "Apple Mail (.emlx)", "eml": "Folders of .eml files", "mh": "MH folders",
+                "msg": "Folders of Outlook .msg items", "pst": "Outlook PST/OST", "dbx": "Outlook Express DBX",
+                "olm": "Outlook for Mac OLM"}
+
 CLEANUP_LABELS = {
     "obsolete_software": "Obsolete software",
     "known_software": "Known OS and software files (public hash sets)",
@@ -38,6 +43,7 @@ CLEANUP_LABELS = {
     "trash": "Trash folders",
     "system": "Internal system folders",
     "system_junk": "System helper files (.DS_Store, ._*)",
+    "mail_held": "Mailbox files a mail archiver holds in full (archivero mail prune)",
 }
 
 
@@ -327,7 +333,23 @@ def write_html(an, out, depth):
     if an.loose_mail:
         a("<p>Email outside profiles: %s.</p>" % ", ".join(
             "%s: %d (%s)" % (E(k), v[0], human(v[1])) for k, v in sorted(an.loose_mail.items())))
-    a("<p class='muted'>Looking inside mailboxes (messages, senders, dates) is phase 2 of the roadmap.</p>")
+    mail = an.mail
+    if mail["by_format"]:
+        a("<table><tr><th>Mailboxes found (archivero mail)</th><th class='n'>Mailboxes</th>"
+          "<th class='n'>Inside archives</th><th class='n'>Held by the mail archive</th><th class='n'>Size</th></tr>")
+        for fmt, t in sorted(mail["by_format"].items(), key=lambda x: -x[1]["bytes"]):
+            a("<tr><td>%s</td><td class='n'>%d</td><td class='n'>%d</td><td class='n'>%d</td><td class='n'>%s</td>"
+              "</tr>" % (E(MAIL_FORMATS.get(fmt, fmt)), t["n"], t["inside"], t["held"], human(t["bytes"])))
+        a("</table>")
+        if mail["held"] or mail["pruned"]:
+            a("<p>%d mailboxes (%s) are held in full by the mail archive; %d of their files can be deleted "
+              "on disk with <code>archivero mail prune</code>, which asks for each one%s.</p>" % (
+                  mail["held"], human(mail["held_bytes"]), len(mail["held_files"]),
+                  "; %d files (%s) already deleted that way" % (mail["pruned"], human(mail["pruned_bytes"]))
+                  if mail["pruned"] else ""))
+    else:
+        a("<p class='muted'><code>archivero mail</code> finds every mailbox (also inside archives and disk images) "
+          "for a mail archiver such as bitácora.</p>")
 
     # Archives and disk images
     a("<h2>Archives and disk images</h2>")

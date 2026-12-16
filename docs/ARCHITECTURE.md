@@ -50,6 +50,7 @@
 | `media_index.py` | `archivero media`: the media index (metadata, thumbnails, dHash, non-personal flags) |
 | `known.py` | `archivero known`: SHA-1 of software-like files, looked up in the CIRCL Bloom filter, NSRL or the CIRCL API |
 | `osversion.py` | Parsers for the files that state an OS version (registry hive, `SystemVersion.plist`, `os-release`…) |
+| `mail.py` | `archivero mail`: mailboxes found and marked for a mail archiver, the inbox, receipts and `prune` |
 
 ## Data model
 
@@ -77,6 +78,9 @@
   known-file sets said about it. See [Known-file filter](#known-file-filter-knownpy).
 - **`member_versions`**: OS version files found inside containers (`known --archives`), the same JSON
   record that files on disk keep in `files.extra.os_version`.
+- **`mail_sources`**: one row per mailbox found by `archivero mail`, on disk or inside a container; `mail_sniff`
+  caches what the first bytes of each candidate said; `mail_kept` records what a mail archiver holds in full (its
+  receipt); `mail_pruned` the files deleted by `archivero mail prune`. See [Mail](#mail-mailpy).
 - **`errors`**: paths that could not be read.
 - **`meta`**: inventory root, the configuration used, and the schema version.
 
@@ -91,7 +95,7 @@ version is rejected.
 | Version | Change |
 |---|---|
 | 1 | v0.1–v0.2 tables |
-| 2 | `media` table and `media_instances` view (milestone M0); later also the `known` table, a new table only, so the version did not change |
+| 2 | `media` table and `media_instances` view (milestone M0); later also the `known`, `member_versions` and `mail_*` tables, new tables only, so the version did not change |
 
 ## Detectors
 
@@ -307,6 +311,49 @@ The unit tests use small filters built with `BloomFilter.write`. `tests/test_kno
 filter (`ARCHIVERO_BLOOM=path`) and API (`ARCHIVERO_ONLINE=1`) and is skipped without them; the *Known-file sets*
 workflow (`.github/workflows/known-sets.yml`) runs it on a GitHub-hosted runner, with the filter in the Actions
 cache (refreshed monthly).
+
+## Mail (`mail.py`)
+
+archivero finds mail and hands it to a mail archiver ([bitácora](https://github.com/isaacagudo/bitacora)); it does
+not read messages ([ADR 0010](adr/0010-mail-sources-for-a-mail-archiver.md),
+[ADR 0011](adr/0011-prune-mail-held-elsewhere.md)).
+
+```
+scan ─▶ archives list ─▶ mail ─▶ mail_sources ──────────────▶ bitacora import --inventory inv.db
+                            │                                          │
+                            └▶ mail stage inbox/ (mailboxes inside     │ --inbox inbox/
+                                 archives, copied with a manifest) ────┘
+bitacora receipt ─▶ receipt.json ─▶ mail release ─▶ mail_kept ─▶ report, mail prune (asks per file)
+```
+
+- **Finding** (`archivero mail`, resumable): candidates by name, then their first 4 KiB:
+
+  | Format | Found by |
+  | --- | --- |
+  | `mbox` | `.mbox`, `.mbx`, `X.mbox/mbox`; a file without an extension next to its `.msf`, or named like a mailbox (`Inbox`, `Enviados`…) inside a Thunderbird profile; any file without an extension that starts with `From ` and a header |
+  | `maildir` | files named `<seconds>.<unique>.<host>[:2,<flags>]` in `cur/` and `new/`, in a folder with at least two of `cur/`, `new/`, `tmp/` (one mailbox per folder; maildir++ subfolders apart); the first bytes of up to three of its files must be messages |
+  | `emlx` | `.emlx`, `.partial.emlx`, grouped by their `.mbox` folder |
+  | `eml` | `.eml` files, by folder; a file without an extension that is one message (RFC 822 header) |
+  | `mh` | numbered files that are messages, by folder |
+  | `msg` | `.msg` files with the OLE signature, by folder |
+  | `pst`, `dbx`, `olm` | `.pst`/`.ost` (signature `!BDN`), `.dbx` (`CF AD 12 FE`; not `Folders.dbx`…), `.olm` |
+
+  Inside listed containers names are enough; `--archives` streams the candidates' first bytes too. `--no-sniff`
+  uses names only on disk. `archivero mail list` prints what was found.
+- **Inbox** (`archivero mail stage DIR [--max-gb N]`): the mailboxes inside containers are copied (streamed,
+  checked, renamed into place) to `DIR/<container name>-<hash>/<inner path>`, and `DIR/archivero-inbox.jsonl`
+  gets one line per mailbox: `container`, `path`, `format`, `inbox` and `files` (`inner`, `staged`, `size`,
+  `blake2b`, `mtime`). The files of a container are looked up once per container, and synced once before the
+  manifest names them. A mailbox found by name only whose first files turn out not to be mail (an application's
+  folders named `cur/` and `new/`) is not added, its copies are removed, and the next `archivero mail` leaves it out.
+- **Receipt** (written by the mail archiver): `{"bitacora_receipt": 1, "archive": …, "mailboxes": [{"container",
+  "path", "format", "messages", "files": [{"path", "size", "blake2b"}]}]}`, paths as in `mail_sources` (inside
+  containers, inner paths). `archivero mail release RECEIPT [--inbox DIR]` records it in `mail_kept` after checking
+  the files against the inventory, and removes the inbox copies it covers.
+- **Prune** (`archivero mail prune RECEIPT`, in a terminal): for each held file on disk, hashed again just before,
+  asks `Delete … ? [s/N]`; `.msf` goes with its mbox; `q` stops; logged in `mail_pruned`. Containers are never
+  rewritten. The report's Email section counts mailboxes by format, inside containers and held, and each held file
+  is a `mail_held` cleanup proposal.
 
 ## Performance
 
