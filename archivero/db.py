@@ -151,6 +151,61 @@ CREATE TABLE IF NOT EXISTS member_versions (
     PRIMARY KEY (container, inner_path)
 );
 
+-- Mailboxes found by 'archivero mail' (ADR 0010), for a mail archiver such as bitácora to read.
+-- container is '' on disk; path is the mbox/PST/DBX/OLM file or the folder of message files
+-- (inside a container: its inner path). format: mbox | maildir | emlx | eml | mh | msg | pst | dbx | olm.
+-- found_by: name | msf | profile | content. fingerprint: 'files:bytes:newest mtime'.
+CREATE TABLE IF NOT EXISTS mail_sources (
+    container   TEXT NOT NULL DEFAULT '',
+    path        TEXT NOT NULL,
+    format      TEXT NOT NULL,
+    found_by    TEXT,
+    profile     TEXT,          -- Thunderbird/Eudora profile or mail folder that holds it
+    n_files     INTEGER,
+    bytes       INTEGER,
+    newest      REAL,
+    oldest      REAL,
+    full_hash   TEXT,          -- single-file mailboxes, when 'dupes' or 'archives inspect' hashed them
+    fingerprint TEXT,
+    note        TEXT,
+    found_at    REAL,
+    PRIMARY KEY (container, path)
+);
+
+-- What the first bytes of a candidate file said (format, or '' for not mail), so a new run reads
+-- only new or changed files.
+CREATE TABLE IF NOT EXISTS mail_sniff (
+    container TEXT NOT NULL DEFAULT '',
+    path      TEXT NOT NULL,
+    size      INTEGER,
+    mtime     REAL,
+    format    TEXT,
+    PRIMARY KEY (container, path)
+);
+
+-- Mailboxes a mail archiver says it holds in full (its receipt, ADR 0011). Kept apart from mail_sources,
+-- which 'archivero mail' rebuilds on every run.
+CREATE TABLE IF NOT EXISTS mail_kept (
+    container TEXT NOT NULL DEFAULT '',
+    path      TEXT NOT NULL,
+    archive   TEXT,              -- the mail archive that holds it
+    receipt   TEXT,              -- receipt file it came from
+    messages  INTEGER,
+    files     TEXT,              -- JSON: [{path, size, blake2b}] as the archiver read them
+    kept_at   REAL,
+    PRIMARY KEY (container, path)
+);
+
+-- Mailbox files deleted by 'archivero mail prune' after a per-file confirmation (ADR 0011).
+CREATE TABLE IF NOT EXISTS mail_pruned (
+    path      TEXT PRIMARY KEY,
+    size      INTEGER,
+    blake2b   TEXT,
+    receipt   TEXT,
+    archive   TEXT,              -- the mail archive that holds the messages
+    pruned_at REAL
+);
+
 -- Every copy of every indexed asset: files on disk and members of archives or disk images.
 CREATE VIEW IF NOT EXISTS media_instances AS
     SELECT m.hash, 'file' AS origin, f.path, NULL AS container, NULL AS inner_path,

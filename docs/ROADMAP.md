@@ -62,17 +62,18 @@ and installers put there. Design in [`OS_LAYOUTS.md`](OS_LAYOUTS.md).
 - [ ] Media index: thumbnails for videos inside archives, sensor size and serial numbers
       from RAW maker notes
 
-## v0.3: email, inside the mailboxes
+## v0.3: email, handed to bitácora
 
-- [ ] `mail` command: stream mbox, EML and PST files and fill a `mailboxes` table
-      (message count, date range, top senders and recipients, attachment volume,
-      empty boxes, boxes holding only deleted messages)
-- [ ] Optional `messages` table (Message-ID, date, from, subject, hash) to find
-      **messages duplicated across profiles and backups**, even when the mbox files
-      differ
-- [ ] Proposal: profiles whose messages all exist elsewhere → `duplicate`
-- [ ] Optional export to `.eml` or to one mbox per year
-- [ ] PST support through `libpff` or `readpst` when available
+Reading messages moved to [bitácora](https://github.com/isaacagudo/bitacora), the mail archive
+([ADR 0010](adr/0010-mail-sources-for-a-mail-archiver.md)); archivero finds the mail and frees the space.
+
+- [x] `archivero mail`: every mailbox (mbox with or without extension, Maildir, MH, Apple Mail, `.eml`, `.msg`,
+      PST/OST, DBX, OLM), on disk and inside archives and disk images, by name and by its first bytes, in a
+      `mail_sources` table
+- [x] `archivero mail stage`: an inbox folder with the mailboxes inside containers and a manifest of their origin
+- [x] Receipts from the mail archive, `mail release`, held mail in the report and cleanup proposals, and
+      `mail prune` asking for each file ([ADR 0011](adr/0011-prune-mail-held-elsewhere.md))
+- [ ] A container whose mail is held and whose other personal files exist elsewhere, proposed as a whole
 
 ## v0.3.5: deeper into archives and images
 

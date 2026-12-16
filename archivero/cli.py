@@ -15,6 +15,9 @@ EPILOG = """Typical workflow:
   archivero media  --db nas.db                # photo/video index + thumbnails (for memento)
   archivero known  --db nas.db --bloom hashlookup-full.bloom   # recognize OS and software files
   archivero known  --db nas.db --archives     # … also inside archives and disk images
+  archivero mail   --db nas.db --archives     # mailboxes, for bitácora (also inside archives)
+  archivero mail stage inbox --db nas.db      # copy mailboxes inside archives to an inbox folder
+  archivero mail prune receipt.json --db nas.db   # delete mail bitácora holds, asking for each file
   archivero report --db nas.db --out report
   archivero plan   --db nas.db --dest /Volumes/New --out plan.csv
   archivero apply  --plan plan.csv            # dry run
@@ -69,6 +72,25 @@ def main(argv=None):
                         "streamed in memory")
     p.add_argument("--force", action="store_true", help="hash every candidate again")
     p.add_argument("--workers", type=int, help="parallel reads (default 4)")
+
+    p = sub.add_parser("mail", help="find mailboxes (mbox, Maildir, Apple Mail, EML, PST, DBX…) and mark them "
+                                    "for a mail archiver such as bitácora (resumable)")
+    p.add_argument("action", nargs="?", default="find",
+                   choices=["find", "list", "stage", "release", "prune"],
+                   help="find (default): fill the mail_sources table · list: print what was found · "
+                        "stage DIR: copy the mailboxes inside archives to an inbox folder · release RECEIPT: "
+                        "record what a mail archiver holds in full · prune RECEIPT: offer to delete those "
+                        "mailbox files, asking for each one")
+    p.add_argument("target", nargs="?", help="inbox folder (stage) or receipt file (release, prune)")
+    common(p)
+    p.add_argument("--max-gb", type=float, help="stage: copy at most this much now (the rest on the next run)")
+    p.add_argument("--inbox", help="release: also remove the inbox copies of what the receipt holds")
+    p.add_argument("--archives", action="store_true",
+                   help="also read the first bytes of candidate members inside listed archives and disk images "
+                        "(streamed in memory); without it, mailboxes inside them are found by name only")
+    p.add_argument("--no-sniff", action="store_true",
+                   help="names only: do not read the first bytes of candidate files on disk")
+    p.add_argument("--force", action="store_true", help="read the first bytes of every candidate again")
 
     p = sub.add_parser("archives", help="list or inspect archives and disk images without extracting them")
     p.add_argument("action", choices=["list", "inspect"],
@@ -129,6 +151,21 @@ def main(argv=None):
                 cfg["known_workers"] = args.workers
             run_known(con, cfg, args.bloom, args.nsrl, args.online, args.images, args.force,
                       archives=args.archives)
+        elif args.cmd == "mail":
+            from . import mail
+            if args.action in ("stage", "release", "prune") and not args.target:
+                sys.exit("archivero mail %s needs a %s." % (args.action, "folder" if args.action == "stage"
+                                                            else "receipt file"))
+            if args.action == "find":
+                mail.find_mail(con, cfg, archives=args.archives, sniff_files=not args.no_sniff, force=args.force)
+            elif args.action == "list":
+                mail.list_mail(con)
+            elif args.action == "stage":
+                mail.stage_mail(con, cfg, args.target, max_gb=args.max_gb)
+            elif args.action == "release":
+                mail.release_mail(con, args.target, inbox=args.inbox)
+            else:
+                mail.prune_mail(con, args.target)
         elif args.cmd == "archives":
             from .archives import inspect_containers, list_containers
             if args.action == "list":

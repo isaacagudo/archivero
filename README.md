@@ -29,7 +29,7 @@
 | 🎵 **Music** | Album folders and, if you want, artist and album from the ID3 tags |
 | 📄 **Documents** | PDFs, Word files, spreadsheets and slides, grouped by year |
 | 🧑‍💻 **Code projects** | Recognized as a whole (`package.json`, `.git`, `pom.xml`…), without getting lost in `node_modules` |
-| ✉️ **Email** | Thunderbird profiles and their **mbox** files, even without an extension, plus loose PST and EML files |
+| ✉️ **Email** | Every mailbox (mbox with or without extension, Maildir, Apple Mail, EML, PST, DBX…), also inside archives and disk images, found by name and content and handed to [bitácora](https://github.com/isaacagudo/bitacora); once bitácora holds a mailbox, `mail prune` deletes it asking for each file |
 | 🗜️ **Old software** | Folders of installers, ISOs and `.app` bundles that nobody has touched in years |
 | 🖥️ **Old computers** | Recognizes copied Windows, macOS and Linux drives and profiles, **even partial copies**, keeps personal files apart from system files, and says where they came from: *"Windows XP Service Pack 3, probably a Dell laptop (Latitude D630), personal files from 2006–2008"*. The exact version comes from the drive itself (registry, `SystemVersion.plist`, `os-release`) when it is there |
 | 🔎 **Known software** | Recognizes OS and program files **by content**, even copied out of place, with the public NSRL and CIRCL hashlookup sets, **offline** |
@@ -131,6 +131,27 @@ proposals even when they were copied out of place (an old `Program Files` inside
 are listed for review. Hashing is done once and resumable, so a new set can be checked
 later without reading the files again.
 
+### Mail, for bitácora
+
+```bash
+archivero mail       --db nas.db --archives     # every mailbox, also inside archives and disk images
+archivero mail list  --db nas.db
+archivero mail stage inbox --db nas.db          # copy the ones inside archives to an inbox folder
+bitacora import --inventory nas.db --inbox inbox
+bitacora receipt receipt.json                   # what bitácora holds in full, after a verified backup
+archivero mail release receipt.json --db nas.db --inbox inbox
+archivero mail prune   receipt.json --db nas.db # asks before deleting each file
+```
+
+`mail` finds mbox files (with or without an extension, inside Thunderbird profiles or not), Maildir and MH
+folders, Apple Mail mailboxes, `.eml` and `.msg` folders, Outlook PST/OST, Outlook Express DBX and Outlook for
+Mac OLM, by name and by their first bytes, and marks them in the inventory. [bitácora](https://github.com/isaacagudo/bitacora)
+reads that list and keeps the mail. Mailboxes inside archives and disk images reach it through an inbox folder,
+so bitácora only ever reads plain files. Once bitácora holds a mailbox in full and its archive has a verified
+backup, its receipt lets archivero mark it, and `mail prune` offers to delete each of its files, checking its hash
+again right before asking ([ADR 0011](docs/adr/0011-prune-mail-held-elsewhere.md)). Mailboxes inside archives are
+never rewritten.
+
 Happy with the proposal? Generate a plan and apply it **by copying** into a new
 structure:
 
@@ -156,6 +177,7 @@ flowchart LR
     D -->|plan| P[plan.csv<br/>editable]
     D -->|media| M[Media index<br/>+ thumbnails]
     D -->|known| K[SHA-1 → NSRL /<br/>CIRCL hashlookup]
+    D -->|mail| E[Mailboxes<br/>for bitácora]
     P -->|apply| N[(New structure<br/>copy only)]
 ```
 
@@ -168,7 +190,9 @@ flowchart LR
 
 ## 🛡️ Safety promise
 
-- No command **deletes or moves** anything in the source.
+- No command **deletes or moves** anything in the source, except `mail prune`, which deletes
+  only mailbox files a mail archive holds in full, checks each one's hash just before, and
+  asks you about every file.
 - Cleanup is a **proposal** (`cleanup_proposals.csv`), with the reason for every item
   and an `approve` column for you to fill in.
 - For every group of duplicates it states **which copy is kept and why**: the one
@@ -224,8 +248,8 @@ catalogs, WhatsApp backups or virtual machines, takes a few lines. See
   the media index are done, and disk images (also gzip-compressed) are read in place with
   the known-file filter and OS versions inside archives; left are `Windows.old`, Photos
   libraries and iCloud Drive as special cases ([design](docs/OS_LAYOUTS.md)).
-- **v0.3. Email, inside the mailboxes:** messages, senders and dates for every mbox,
-  and messages duplicated across profiles.
+- **v0.3. Email, handed to bitácora** (done): every mailbox found and marked, an inbox for
+  those inside archives, receipts and `mail prune`.
 - **v0.4:** whole duplicated folders (Merkle hash) and near-identical photos.
 - **v0.5:** quarantine with `undo`, and hash verification when copying.
 - **v0.6–0.7:** parallel scanning, tens of millions of files, interactive report,
