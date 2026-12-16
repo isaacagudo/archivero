@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-from . import diskimage
+from . import diskimage, filehistory
 from .categories import classify
 from .config import DEFAULTS
 from .dates import best_date, from_filename, ts_to_str
@@ -345,6 +345,10 @@ class DiskBackend:
         return k if diskimage.kind_available(k) else None
 
     def _fallback(self, path, err):
+        # 7-Zip takes one piece of a File History disk for a whole disk.
+        if filehistory.is_vmdk_version(os.path.basename(path)):
+            raise err or diskimage.ImageError("VMDK disks kept by File History need pytsk3 and libvmdk "
+                                              "(pip install \"archivero[images]\")")
         # 7-Zip cannot read a folder (sparse bundle) nor an encrypted image: say what The Sleuth Kit found.
         if err is not None and (diskimage.image_kind(path) == "sparsebundle" or "encrypted" in str(err)):
             raise err
@@ -538,6 +542,29 @@ def _like_prefix(d):
     return d.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _vmdk_versions(rows):
+    """The states of the VMDK disks kept by Windows File History, and the paths of all their files."""
+    folders = {}
+    for path, d, name, size, mtime in rows:
+        if filehistory.is_vmdk_version(name):
+            folders.setdefault(d, []).append((path, name, size, mtime))
+    states = [s for _, files in sorted(folders.items()) for s in filehistory.vmdk_states(files)]
+    return states, {f[0] for files in folders.values() for f in files}
+
+
+def _forget_vmdk_pieces(con):
+    """Drop what earlier versions recorded for single pieces of File History disks (7-Zip took each one
+    for a disk), so their disks are listed whole."""
+    rows = con.execute("SELECT path, dir, name, size, mtime FROM files WHERE name LIKE '%UTC).vmdk'").fetchall()
+    states, versions = _vmdk_versions(rows)
+    keys = {s.key for s in states}
+    for path, backend in con.execute("SELECT path, backend FROM containers").fetchall():
+        if path in versions and (path not in keys or backend == "7zip"):
+            con.execute("DELETE FROM members WHERE container=?", (path,))
+            con.execute("DELETE FROM containers WHERE path=?", (path,))
+    con.commit()
+
+
 def _containers(con, paths=None, cfg=None):
     rows = con.execute("SELECT path, dir, name, size, mtime FROM files ORDER BY path").fetchall()
     sel = set(os.path.abspath(p) for p in paths) if paths else None
@@ -546,9 +573,13 @@ def _containers(con, paths=None, cfg=None):
     for path, size, mtime in _bundles(con, rows):
         if sel is None or path in sel:
             yield path, os.path.basename(path), size, mtime, "sparsebundle"
+    states, versions = _vmdk_versions(rows)
+    for s in states:  # one container per state of the disk, whatever its number of pieces and copies
+        if sel is None or sel.intersection(s.paths):
+            yield s.key, os.path.basename(s.key), s.size, s.mtime, "image"
     for path, d, name, size, mtime in rows:
         fmt = container_format(name)
-        if not fmt or (sel is not None and path not in sel):
+        if not fmt or path in versions or (sel is not None and path not in sel):
             continue
         m = VMDK_EXTENT.match(name) if name.lower().endswith(".vmdk") else None
         if m and (d, (m.group(1) + ".vmdk").lower()) in vmdks:
@@ -602,6 +633,7 @@ def list_containers(con, cfg, paths=None, force=False, deep=False):
     Archives without an index (tar.gz, compressed disk images) above archive_stream_max_gb are
     deferred unless deep=True: listing them means decompressing them once, in memory."""
     max_stream = cfg["archive_stream_max_gb"] * 1024 ** 3
+    _forget_vmdk_pieces(con)
     done = {r[0]: r[1] for r in con.execute("SELECT path, status FROM containers")}
     # Images that 7-Zip listed before The Sleuth Kit could read them (it only sees their partitions):
     # listed again, now with the files inside.

@@ -171,3 +171,42 @@ def sparsebundle(path, disk, band=1024 * 1024):
         if chunk.count(0) != len(chunk):
             with open(os.path.join(path, "bands", "%x" % (i // band)), "wb") as f:
                 f.write(chunk.rstrip(b"\0") if i + band >= len(disk) else chunk)
+
+
+def vmdk_extent(data):
+    """One sparse VMDK extent (a piece of a split disk) holding `data`; all-zero grains are left out."""
+    grain, per_table = 64 * 1024, 512
+    sectors = (len(data) + SECTOR - 1) // SECTOR
+    n = (len(data) + grain - 1) // grain
+    tables = (n + per_table - 1) // per_table
+    dir_sectors, table_sectors = (tables * 4 + SECTOR - 1) // SECTOR, per_table * 4 // SECTOR
+    copies = [1, 1 + dir_sectors + tables * table_sectors]     # redundant directory, then the main one
+    overhead = (copies[1] + dir_sectors + tables * table_sectors + 127) // 128 * 128
+    entries, grains = [], []
+    for i in range(n):
+        g = data[i * grain:(i + 1) * grain].ljust(grain, b"\0")
+        if g.count(0) == grain:
+            entries.append(0)
+        else:
+            entries.append(overhead + len(grains) * 128)
+            grains.append(g)
+    entries += [0] * (tables * per_table - n)
+    h = struct.pack("<4sIIQQQQIQQQB4sH", b"KDMV", 1, 3, sectors, 128, 0, 0, per_table, copies[0], copies[1],
+                    overhead, 0, b"\n \r\n", 0).ljust(SECTOR, b"\0")
+    meta = b""
+    for at in copies:
+        meta += struct.pack("<%dI" % tables, *(at + dir_sectors + t * table_sectors for t in range(tables))
+                            ).ljust(dir_sectors * SECTOR, b"\0")
+        meta += struct.pack("<%dI" % len(entries), *entries)
+    return (h + meta).ljust(overhead * SECTOR, b"\0") + b"".join(grains)
+
+
+def vmdk_descriptor(extents, cid, parent_cid=0xFFFFFFFF, parent=None):
+    """The text descriptor of a split VMDK. extents: [(sectors, file name)]."""
+    lines = ["# Disk DescriptorFile", "version=1", 'encoding="windows-1252"', "CID=%08x" % cid,
+             "parentCID=%08x" % parent_cid, 'isNativeSnapshot="no"', 'createType="twoGbMaxExtentSparse"']
+    if parent:
+        lines.append('parentFileNameHint="%s"' % parent)
+    lines += ["", "# Extent description"] + ['RW %d SPARSE "%s"' % e for e in extents]
+    lines += ["", "# The Disk Data Base", "#DDB", "", 'ddb.adapterType = "lsilogic"', ""]
+    return "\n".join(lines).encode()

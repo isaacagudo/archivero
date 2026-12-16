@@ -36,6 +36,7 @@ import struct
 import time
 from collections import OrderedDict
 
+from . import filehistory
 from .util import human
 
 BLOCK = 1024 * 1024          # read-cache granularity
@@ -371,6 +372,26 @@ class VdiImage:
         self.f.close()
 
 
+def parent_folders(folder, hint):
+    """(folders, name): where the parent disk of a snapshot or linked clone may be, and its file name.
+
+    The hint is a name, or the full path the disk had on its own computer
+    (`D:\\VMs\\Server\\Server.vmdk`). The copy rarely keeps the whole path, so the end of it is looked for
+    next to the disk and then from each folder above."""
+    *dirs, name = [p for p in hint.replace("\\", "/").split("/") if p]
+    dirs = [d for d in dirs if d not in (".", "..") and not d.endswith(":")]
+    out, above = [folder], folder
+    while dirs:
+        for i in range(len(dirs)):
+            f = os.path.join(above, *dirs[i:])
+            if f not in out and os.path.isdir(f):
+                out.append(f)
+        if os.path.dirname(above) == above:
+            break
+        above = os.path.dirname(above)
+    return out, name
+
+
 class LibyalImage:
     """VMDK, VHD/VHDX, QCOW2 and EWF (E01) through the libyal Python bindings (read-only)."""
 
@@ -383,8 +404,13 @@ class LibyalImage:
                 kind.upper(), self.MODULES[kind].replace("py", "lib", 1) + "-python"))
         self.kind, self.mod = kind, mod
         self.chain = []  # VMDK snapshots: the parent disks they read through
+        self.files = []  # pieces opened here (File History versions)
+        self.notes = []
         try:
-            self.h = self._open(path)
+            if kind == "vmdk" and filehistory.is_vmdk_version(os.path.basename(path)):
+                self.h = self._open_version(path)
+            else:
+                self.h = self._open(path)
             self.size = self.h.get_media_size()
         except (IOError, OSError, ValueError) as err:
             self.close()
@@ -398,9 +424,10 @@ class LibyalImage:
             h.open_extent_data_files()
             parent = h.get_parent_filename() if h.get_parent_content_identifier() not in (None, 0xFFFFFFFF) else None
             if parent and depth < 32:
-                ppath = os.path.join(os.path.dirname(path), parent)
-                if not os.path.isfile(ppath):
-                    raise ImageError("snapshot of %s, which is not next to it" % parent)
+                folders, name = parent_folders(os.path.dirname(path), parent)
+                ppath = next((p for p in (os.path.join(f, name) for f in folders) if os.path.isfile(p)), None)
+                if ppath is None:
+                    raise ImageError("snapshot or clone of %s, which was not found" % parent)
                 ph = self._open(ppath, depth + 1)
                 self.chain.append(ph)
                 h.set_parent(ph)
@@ -412,6 +439,68 @@ class LibyalImage:
         h = m.file()
         h.open(path)
         return h
+
+    def _open_version(self, path):
+        """A VMDK kept by Windows File History: its pieces and parents are found by date, not by name."""
+        states = filehistory.folder_states(os.path.dirname(path))
+        state = next((s for s in states if path in s.paths), None)
+        if state is None:
+            raise ImageError("not a disk File History kept whole")
+        if state.missing:
+            raise ImageError("File History kept only %d of the %d pieces of this state of %s" % (
+                len(state.pieces), len(state.pieces) + len(state.missing), state.disk))
+        self.notes.append("%s as of %s, from File History" % (
+            state.disk, time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(state.mtime))))
+        return self._open_state(state)
+
+    def _open_state(self, state, depth=0):
+        if state.descriptor is None:
+            raise ImageError("File History kept no descriptor of %s" % state.disk)
+        h = self.mod.handle()
+        h.open(state.descriptor)
+        try:
+            paths = []
+            if state.pieces:
+                for i in range(h.get_number_of_extents()):
+                    name = h.get_extent_descriptor(i).get_filename() or ""
+                    if name.lower() not in state.pieces:
+                        raise ImageError("File History kept no copy of %s" % (name or "a piece"))
+                    paths.append(state.pieces[name.lower()])
+            else:
+                paths.append(state.descriptor)
+            files = []
+            for p in paths:
+                files.append(open(p, "rb"))
+                self.files.append(files[-1])
+            h.open_extent_data_files_as_file_objects(files)
+            cid = h.get_parent_content_identifier()
+            parent = h.get_parent_filename() if cid not in (None, 0xFFFFFFFF) else None
+            if parent and depth < 32:
+                ph = self._open_parent(os.path.dirname(state.descriptor), parent, cid, state, depth)
+                self.chain.append(ph)
+                h.set_parent(ph)
+        except Exception:
+            h.close()
+            raise
+        return h
+
+    def _open_parent(self, folder, hint, cid, child, depth):
+        """The state of the parent disk that a snapshot or linked clone was made on: the one with its
+        content identifier, looking first at the last ones before the child's own date."""
+        folders, name = parent_folders(folder, hint)
+        for f in folders:
+            found = [s for s in filehistory.folder_states(f)
+                     if s.disk.lower() == name.lower() and s.descriptor and not s.missing]
+            found.sort(key=lambda s: (s.mtime <= child.mtime, s.mtime), reverse=True)
+            for s in found:
+                h = self.mod.handle()
+                h.open(s.descriptor)
+                same = h.get_content_identifier() == cid
+                h.close()
+                if same:
+                    return self._open_state(s, depth + 1)
+        raise ImageError("snapshot or clone of %s, and File History kept no whole copy of the state it "
+                         "needs" % name)
 
     def read_at(self, off, n):
         if off >= self.size:
@@ -428,6 +517,8 @@ class LibyalImage:
                     h.close()
                 except Exception:
                     pass
+        for f in self.files:
+            f.close()
 
 
 # Kind of image by file name; the kind decides how the bytes of the disk are reached.
@@ -779,7 +870,8 @@ class DiskImage:
         if not self.volumes:
             self.src.close()
             raise ImageError("; ".join(self.notes) or
-                             "no file system that can be read (encrypted, unknown or damaged?)")
+                             "no file system that can be read (empty, encrypted, unknown or damaged?)")
+        self.notes += getattr(self.src, "notes", [])
 
     def _try_fs(self, offset, size):
         t = self.pytsk3
