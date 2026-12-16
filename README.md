@@ -33,7 +33,7 @@
 | 🗜️ **Old software** | Folders of installers, ISOs and `.app` bundles that nobody has touched in years |
 | 🖥️ **Old computers** | Recognizes copied Windows, macOS and Linux drives and profiles, **even partial copies**, keeps personal files apart from system files, and says where they came from: *"Windows XP Service Pack 3, probably a Dell laptop (Latitude D630), personal files from 2006–2008"*. The exact version comes from the drive itself (registry, `SystemVersion.plist`, `os-release`) when it is there |
 | 🔎 **Known software** | Recognizes OS and program files **by content**, even copied out of place, with the public NSRL and CIRCL hashlookup sets, **offline** |
-| 🗃️ **Archives and disk images** | Looks inside zip, tar, 7z, rar, ISO, whole-drive images (even **gzip-compressed** `disk.dd.gz`), virtual machine disks (VMDK, VHD, QCOW2, VDI) and **Time Machine** backups, **without extracting them** or needing free space, and tells you whether a backup zip is already extracted somewhere else |
+| 🗃️ **Archives and disk images** | Looks inside zip, tar, 7z, rar, ISO, whole-drive images (even **gzip-compressed** `disk.dd.gz`), virtual machine disks (VMDK, VHD, QCOW2, VDI; also the versions **Windows File History** keeps) and **Time Machine** backups, **without extracting them** or needing free space, and tells you whether a backup zip is already extracted somewhere else |
 | 👯 **Duplicates** | Confirmed by content in two passes, with a sensible rule for which copy to keep |
 | 🧹 **Junk** | `.DS_Store`, `Thumbs.db`, network trash folders, caches and regenerable dependencies |
 

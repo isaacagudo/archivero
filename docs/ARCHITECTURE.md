@@ -41,6 +41,7 @@
 | `dupes.py` | Size → quick hash (first and last 64 KB) → full BLAKE2b, in parallel |
 | `archives.py` | List and hash archive / disk image members without extracting (zip, tar, single compressed files, libarchive, disk image and 7-Zip backends) |
 | `diskimage.py` | Disk images opened in place: sources for raw, split, gzip (seek index), VDI, and VMDK/VHD/QCOW2/E01 (libyal); partitions and file systems through The Sleuth Kit |
+| `filehistory.py` | VMDK disks renamed by Windows File History: which version of each piece belongs to each state of the disk |
 | `layouts.py` | OS layout knowledge as data: scored markers, zone rules, provenance clues |
 | `zones.py` | Rebuilds the folder tree, detects drives and profiles (partial copies too), assigns zones, describes sources |
 | `analysis.py` | Per-folder aggregates, units, zones and sources, duplicates, cleanup proposals, folder labels |
@@ -179,7 +180,9 @@ and disk images.
   block map; macOS sparse bundles (Time Machine on a NAS) through `Info.plist` and their band
   files (the scan measures a `.sparsebundle` folder in bulk, detection `sparsebundle`); VMDK (sparse, stream-optimized, flat, split, snapshots through their parent),
   VHD/VHDX, QCOW2 and EWF `.E01` through the libyal bindings. VMDK extents next to their
-  descriptor are not containers. Images that 7-Zip listed before a reader was installed are
+  descriptor are not containers. VMDK disks kept by Windows File History, with a date in the name of every
+  piece, are put together by modification time, one container per whole state of the disk
+  (`filehistory.py`, [ADR 0010](adr/0010-file-history-disks.md)). Images that 7-Zip listed before a reader was installed are
   listed again.
 - **File systems.** The source is handed to The Sleuth Kit (`pytsk3`) through a small image
   class with a 64 MiB read cache. It reads the
