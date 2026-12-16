@@ -1,4 +1,4 @@
-"""Disks kept by Windows File History, which renames every version it copies (ADR 0010).
+"""Disks kept by Windows File History, which renames every version it copies (ADR 0012).
 
 File History stores `disk-s001.vmdk` as `disk-s001 (2015_06_10 09_00_00 UTC).vmdk`, once per
 version. A VMDK split in pieces then loses its structure: its descriptor names pieces that no

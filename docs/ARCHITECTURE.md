@@ -182,7 +182,7 @@ and disk images.
   VHD/VHDX, QCOW2 and EWF `.E01` through the libyal bindings. VMDK extents next to their
   descriptor are not containers. VMDK disks kept by Windows File History, with a date in the name of every
   piece, are put together by modification time, one container per whole state of the disk
-  (`filehistory.py`, [ADR 0010](adr/0010-file-history-disks.md)). Images that 7-Zip listed before a reader was installed are
+  (`filehistory.py`, [ADR 0012](adr/0012-file-history-disks.md)). Images that 7-Zip listed before a reader was installed are
   listed again.
 - **File systems.** The source is handed to The Sleuth Kit (`pytsk3`) through a small image
   class with a 64 MiB read cache. It reads the

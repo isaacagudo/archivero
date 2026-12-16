@@ -1,4 +1,4 @@
-"""VMDK disks kept by Windows File History, which puts a date in the name of every version (ADR 0010)."""
+"""VMDK disks kept by Windows File History, which puts a date in the name of every version (ADR 0012)."""
 
 import calendar
 import os

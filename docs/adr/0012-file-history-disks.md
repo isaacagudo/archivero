@@ -1,4 +1,4 @@
-# 0010. Virtual disks kept by Windows File History are read state by state
+# 0012. Virtual disks kept by Windows File History are read state by state
 
 - Status: Accepted
 - Date: 2026-12-16

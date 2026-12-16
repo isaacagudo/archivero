@@ -81,7 +81,7 @@ and installers put there. Design in [`OS_LAYOUTS.md`](OS_LAYOUTS.md).
       gzip-compressed (v0.2, ADR 0009)
 - [x] VMDK (sparse, stream-optimized, flat, split, snapshots), VHD/VHDX, QCOW2, VDI, E01 and
       raw images in pieces (`.001`), all read in place (ADR 0009)
-- [x] VMDK disks kept by Windows File History, one container per whole state of the disk (ADR 0010)
+- [x] VMDK disks kept by Windows File History, one container per whole state of the disk (ADR 0012)
 - [x] Time Machine sparse bundles on a NAS (HFS+, hard links counted once) and APFS volumes
       (current files) (ADR 0009)
 - [ ] Older APFS snapshots (Time Machine on APFS), loose `Backups.backupdb` copies, encrypted
